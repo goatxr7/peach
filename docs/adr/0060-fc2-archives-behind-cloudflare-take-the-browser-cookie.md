@@ -1,15 +1,16 @@
 # ADR-0060：FC2 链接上 FC2PPV-DB 与 JAVten，Cloudflare 后面的站用浏览器的 Cookie 进
 
-- 状态：Accepted
+- 状态：已采纳
 - 日期：2026-09-24
-- 修订：ADR-0043「移除 fc2ppvdb」那一节（旧域 fc2ppvdb.com 仍判已关；新域 fc2ppv-db.com 由 Peach 自写解析器接回）
+- 修订：[ADR-0043](0043-amane-sites-via-thin-bridge-subprocess.md)（「移除 fc2ppvdb」一节：旧域 fc2ppvdb.com 仍判已关，新域 fc2ppv-db.com 由 Peach 自写解析器接回）
+- 被修订：[ADR-0065](0065-cloudflare-sources-load-in-the-local-browser.md)（第五条「UA 走整站、Cookie 由用户贴」与「后果」第二条「自动过验证不做」）
 
 ## 背景
 
 FC2 链是发行方商品页 → fc2cmadb → JavArchive。下架作品在 fc2cmadb 也常常没有，JavArchive 只给标题与转存封面，
 演员一栏整条链只有 fc2cmadb 一处。用户给了两站：fc2ppv-db.com（旧 fc2ppvdb.com 关站后新起的 FC2 元数据库）与
 javten.com（fc2hub.com 的后继，OpenAver issue #186 的 FC2 刮削经验点名它），要求「研究下怎么抓取，需要 cookie
-的话就在来源里加 cookie」。同时评估的 bigboobs.pink 不按 FC2 号索引、只按女优聚合文章，本轮不接。
+的话就在来源里加 cookie」。同时评估的 bigboobs.pink 不按 FC2 号索引、只按女优聚合文章，本 ADR 不接。
 
 ## 实测（2026-09-24）
 

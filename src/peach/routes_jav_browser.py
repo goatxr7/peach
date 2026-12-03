@@ -7,7 +7,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from . import interface_text
 from .config import PROJECT_ROOT
-from .jav_browser import identify_source, page_edition
+from .jav_browser import code_key, identify_source, page_edition, whole_release
 from .routes_auth import require_auth
 from .user_messages import error_detail, message_fields
 
@@ -39,26 +39,40 @@ def userscript_bridge(request: Request):
                                  "Content-Security-Policy": "default-src 'none'; frame-ancestors 'self'; base-uri 'none'"})
 
 
-def status(code: str, service=Depends(browser_client)):
+def _local_names(service, code):
+    from .web_jav_browser_people import local_names
+    return lambda: local_names(service.contract, code)
+
+
+def status(code: str, record: bool = False, service=Depends(browser_client)):
     try:
-        return JSONResponse(service.status(code), headers={"Cache-Control": "no-store"})
+        result = service.status(code)
+        response = JSONResponse({**result, **service.want_state(code)}, headers={"Cache-Control": "no-store"})
     except ValueError as error:
         raise HTTPException(400, error_detail(error)) from None
+    # 作品浮卡与列表面板都用这条查状态；用户脚本只在作品页本身、且开了「记录浏览」时带 `record=1`。
+    if record:
+        service.browsing.work(result["code"], _local_names(service, result["code"]))
+    return response
 
 
 def active(service=Depends(browser_client)):
     return JSONResponse(service.active(), headers={"Cache-Control": "no-store"})
 
 
-def identify(source_url: str, code: str = "", service=Depends(browser_client)):
+def identify(source_url: str, code: str = "", record: bool = False, service=Depends(browser_client)):
     try:
-        status = service.status(identify_source(source_url, code))
+        # 分段发售的商品页（`sora00613a`）按整片番号查状态与添加。
+        status = service.status(whole_release(identify_source(source_url, code), source_url, service.edition_probe))
         # 作品同时有特典版与通常版时带回来源页是哪一版，用户脚本据此给出两个添加按钮。
         edition = page_edition(source_url, service.edition_probe)
-        return JSONResponse({**status, **({"edition": edition} if edition else {})},
-                            headers={"Cache-Control": "no-store"})
+        response = JSONResponse({**status, **service.want_state(status["code"]), **({"edition": edition} if edition else {})},
+                                headers={"Cache-Control": "no-store"})
     except ValueError as error:
         raise HTTPException(400, error_detail(error)) from None
+    if record:
+        service.browsing.work(status["code"], _local_names(service, status["code"]), source_url)
+    return response
 
 
 def updates(request: Request, service=Depends(browser_client)):
@@ -75,14 +89,16 @@ def people(request: Request, codes: str, performers: list[str] = Query(default=[
         raise HTTPException(400, error_detail(error)) from None
 
 
-def performer(request: Request, source_url: str, names: list[str] = Query(default=[]),
+def performer(request: Request, source_url: str, names: list[str] = Query(default=[]), record: bool = False,
               service=Depends(browser_client)):
     from .web_jav_browser_performer import performer_status
     try:
         result = performer_status(service.contract, request.app.state.preview_service, source_url, names)
-        return JSONResponse(result, headers={"Cache-Control": "no-store"})
     except ValueError as error:
         raise HTTPException(400, error_detail(error)) from None
+    if record:
+        service.browsing.performer(source_url, result["name"])
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
 
 def follow_performer(request: Request, body: dict = Body(...), service=Depends(browser_client)):
@@ -104,6 +120,18 @@ def retry_postprocess(body: dict = Body(...), service=Depends(browser_client)):
 def prioritize(body: dict = Body(...), service=Depends(browser_client)):
     try:
         return JSONResponse(service.prioritize(body.get("code")), headers={"Cache-Control": "no-store"})
+    except ValueError as error:
+        raise HTTPException(400, error_detail(error)) from None
+
+
+def want(body: dict = Body(...), service=Depends(browser_client)):
+    """从用户脚本登记想要，与想要清单的「按番号添加」同一入口（ADR-0161）；已登记的原样返回。"""
+    from .web_wants import w_wants
+    try:
+        code = code_key(body.get("code"))
+        result = w_wants(service.contract, {"action": "add", "code": code})
+        return JSONResponse({**service.status(code), "want": {"phase": result["want"]["phase"], "created": result["created"]}},
+                            headers={"Cache-Control": "no-store"})
     except ValueError as error:
         raise HTTPException(400, error_detail(error)) from None
 
@@ -162,6 +190,7 @@ def create_router(local_only) -> APIRouter:
     router.add_api_route("/api/jav-browser/performer", performer, methods=["GET"])
     router.add_api_route("/api/jav-browser/performer", follow_performer, methods=["POST"])
     router.add_api_route("/api/jav-browser/dismiss", dismiss, methods=["POST"])
+    router.add_api_route("/api/jav-browser/want", want, methods=["POST"])
     router.add_api_route("/api/jav-browser/errors", errors, methods=["POST"])
     permissions = [Depends(require_auth), Depends(local_only)]
     router.add_api_route("/api/configuration/jav-browser", settings, methods=["GET"], dependencies=permissions)

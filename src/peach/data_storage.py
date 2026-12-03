@@ -24,6 +24,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import timedelta
 import json
+import logging
 import os
 from pathlib import Path, PureWindowsPath
 import re
@@ -40,11 +41,16 @@ from filelock import FileLock
 
 from . import distribution, interface_text, ledger_backups, settings_file
 from .fsutil import atomic_write_text
-from .user_messages import UserFacingError, UserInterruptedError, UserOSError, UserRuntimeError, UserTimeoutError, UserValueError
+from .user_messages import (UserFacingError, UserInterruptedError, UserOSError, UserRuntimeError, UserTimeoutError,
+                            UserValueError, message_fields, nested_message)
 
 USAGE_NAME = "storage-usage.json"
+USAGE_CATEGORY_VERSION = 2
 REQUEST_NAME = "data-relocation-request.json"
 RESULT_NAME = "data-relocation.json"
+RELOCATION_PROOF = ".peach-relocation-id"
+PATHS_REWRITTEN = ":rewritten"
+LOGGER = logging.getLogger(__name__)
 #: 托盘拉起迁移助手用的参数，`scripts/build_app_entry.py` 按它分发。
 HELPER_FLAG = "--relocate-data"
 #: 请求写下后托盘要在这段时间里接手，过期的请求作废，避免几天后重启时突然搬家。
@@ -62,6 +68,17 @@ _TRANSCODE = re.compile(r"^\d+-.+\.mp4$")
 _ROTATED_LOG = re.compile(r"^(?:.+\.until-\d{8}\.log|crash-\d+\.log)$")
 #: 账本目录里归「数据库备份」的文件：`ledger.pre-*.db` 和它的 `-wal`／`-shm`。
 _BACKUP_FILE = re.compile(r"^ledger\.pre-.+\.db(?:-wal|-shm)?$")
+
+
+def _phrase(code: str, params: dict | None = None, language: str = interface_text.SOURCE_LANGUAGE) -> str:
+    """渲染一句（ADR-0159）；列表参数（每项可以是一句带 code 的话）由 `interface_text.text` 逐项渲染，
+    按语言资源的列表分隔符连起来，前端 `serverLabel` 对列表也这样处理。"""
+    return interface_text.text(f"server:{code}", params, language)
+
+
+def _coded(code: str, params: dict | None = None, *, key: str = "message") -> dict:
+    """`<key>` 放 zh-CN 原文，旁边是 `<key>_code` 与 `<key>_params`。"""
+    return {key: _phrase(code, params), f"{key}_code": code, f"{key}_params": dict(params or {})}
 
 
 def backup_directories(config) -> tuple[Path, ...]:
@@ -97,7 +114,8 @@ class Category:
 #: 预览图从视频抽帧，重建要重新读取整部影片。
 CATEGORIES = tuple(Category(key, cleanable) for key, cleanable in (
     ("database", False), ("backups", True), ("playback", True), ("thumbnails", True), ("previews", False),
-    ("downloads", False), ("sources", False), ("records", False), ("tools", False), ("accounts", False),
+    ("downloads", False), ("follow_snapshots", False), ("source_snapshots", False), ("sources", False),
+    ("records", False), ("project_archives", False), ("tools", False), ("accounts", False),
     ("logs", True), ("other", False),
 ))
 CATEGORY_KEYS = tuple(category.key for category in CATEGORIES)
@@ -112,6 +130,8 @@ def _roots(config) -> dict[str, str]:
     """数据目录下各子目录归哪一类；没有列名的按上一级归类，最外层归「其他」。"""
     from .previews import cover_thumb_root, entity_thumb_root
     generated = config.directory("generated")
+    sources = config.directory("sources")
+    state = config.directory("state")
     pairs = [
         (config.directory("database"), "database"),
         (generated / ledger_backups.ORGANIZE_DIRNAME, "backups"),
@@ -129,8 +149,13 @@ def _roots(config) -> dict[str, str]:
         (generated / "follow-assets", "downloads"),
         (generated / "sample-cache", "downloads"),
         (generated / "provider-cache", "downloads"),
-        (config.directory("sources"), "sources"),
-        (config.directory("state"), "records"),
+        (sources, "sources"),
+        (sources / "follow", "follow_snapshots"),
+        (sources / "library-metadata", "source_snapshots"),
+        (sources / "metadata", "source_snapshots"),
+        (sources / "k-mib", "source_snapshots"),
+        (state, "records"),
+        (state / "project-context", "project_archives"),
         (config.directory("review"), "records"),
         (config.data_root / "archive", "records"),
         (config.directory("tools"), "tools"),
@@ -225,7 +250,7 @@ def measure(config, *, should_stop: Callable[[], bool] = lambda: False,
     storage_budget.record_history(config, data_bytes=allocated if not allocated_error else None,
                                   cache_bytes=capacity['managed_cache_bytes'])
     return {
-        "root": str(root.resolve()), "layout": binding,
+        "root": str(root.resolve()), "layout": binding, "category_version": USAGE_CATEGORY_VERSION,
         "measured_at": time.time(),
         "total_bytes": sum(item["bytes"] for item in totals.values()),
         "total_files": sum(item["files"] for item in totals.values()),
@@ -343,14 +368,15 @@ def clean(config, category: str) -> dict:
 
 
 def read_usage(config) -> dict | None:
-    """只显示当前目录及挂载身份的统计，迁移前或无身份的旧读数失效。"""
+    """只复用当前目录、挂载身份与分类规则下的统计。"""
     from . import storage_budget
     try:
         data = json.loads((config.directory("state") / USAGE_NAME).read_text(encoding="utf-8"))
         current = storage_budget.layout(config, storage_budget.load_policy(config))
     except (OSError, ValueError):
         return None
-    if (not isinstance(data, dict) or data.get("root") != str(config.data_root.resolve())
+    if (not isinstance(data, dict) or data.get("category_version") != USAGE_CATEGORY_VERSION
+            or data.get("root") != str(config.data_root.resolve())
             or data.get('layout') != current):
         return None
     return data
@@ -404,7 +430,8 @@ class StorageJobs:
             thread.join(timeout)
 
     def _run(self, config, keys: list[str]) -> None:
-        message = ""
+        # 清理回执：code 是 `labels.dataStorage.cleaned`、`cleanedInUse`，出错时再接上原因。
+        done: tuple[str, dict] | None = None
         try:
             if keys:
                 freed = failed = 0
@@ -414,21 +441,25 @@ class StorageJobs:
                     result = clean(config, key)
                     freed += result["bytes"]
                     failed += result["failed"]
-                labels = "、".join(item.label for item in CATEGORIES if item.key in keys)
-                message = f"已清理{labels}，释放 {format_size(freed)}"
-                if failed:
-                    message += f"；{failed} 个文件正在使用，未能删除"
+                params = {"labels": [{"code": f"storage.category.{item.key}.label"} for item in CATEGORIES
+                                     if item.key in keys], "size": format_size(freed), "failed": failed}
+                done = ("labels.dataStorage.cleanedInUse" if failed else "labels.dataStorage.cleaned", params)
                 with self._lock:
-                    self._state.update(state="measuring", category="", message=message, files=0, bytes=0)
+                    self._state.update(state="measuring", category="", **_coded(*done), files=0, bytes=0)
             usage = measure(config, report=self._progress)
             atomic_write_text(config.directory("state") / USAGE_NAME, json.dumps(usage))
         except Exception as exc:
-            message = f"{message}；{exc}" if message else str(exc)
+            if done:
+                fields = _coded(done[0] + "ThenFailed", {**done[1], "error": nested_message(exc)})
+            elif isinstance(exc, UserFacingError):
+                fields = _coded(exc.code, exc.params)
+            else:
+                fields = {"message": str(exc)}
             with self._lock:
-                self._state = {"state": "idle", "message": message, "error": True}
+                self._state = {"state": "idle", **fields, "error": True}
             return
         with self._lock:
-            self._state = {"state": "idle", "message": message}
+            self._state = {"state": "idle", **(_coded(*done) if done else {"message": ""})}
 
 
 JOBS = StorageJobs()
@@ -449,36 +480,38 @@ def format_size(size: int) -> str:
 
 # --------------------------------------------------------------------------- 迁移
 
-def availability(config) -> tuple[bool, str]:
-    """这份部署能不能在设置页迁移数据目录；不能时说清为什么、该怎么手动做。"""
+def blocked(config) -> str:
+    """这份部署为什么不能在设置页迁移数据目录：`labels.dataStorage.relocation` 下的 code，能迁移时是空串。"""
     if os.environ.get("PEACH_DISTRIBUTION") == "docker":
-        return False, ("容器的数据目录是宿主机上的数据卷，位置由 compose.yaml 的挂载决定，容器里改不了；"
-                       "在容器里搬走会离开数据卷，重建容器就丢失。请在宿主机上按下面几步迁移")
+        return "labels.dataStorage.relocation.docker"
     if not (distribution.standalone() or os.environ.get("PEACH_TRAY_MANAGED") == "1"
             or os.environ.get("PEACH_HEADLESS_MANAGED") == "1"):
-        return False, ("迁移要由托盘或无桌面服务（python -m peach.server）停止并重新启动 Peach，"
-                       "当前服务是直接启动的。请改用其中一种方式启动后再迁移；也可以退出 Peach，"
-                       "手动移动数据目录，再将 PEACH_DATA_ROOT 设为新位置")
+        return "labels.dataStorage.relocation.unmanaged"
     root = config.data_root.resolve()
     for key in settings_file.DIRECTORY_KEYS:
         raw = (config.directories.get(key) or "").strip()
         directory = config.directory(key)
         if raw and (PureWindowsPath(raw).is_absolute() or Path(raw).is_absolute()):
-            return False, "部分数据设置在数据目录之外，请退出 Peach 后手动迁移"
+            return "labels.dataStorage.relocation.outsideRoot"
         if directory.is_symlink() or directory.is_junction() or not directory.resolve().is_relative_to(root):
-            return False, "部分数据使用了目录链接，请退出 Peach 后手动迁移"
-    return True, ""
+            return "labels.dataStorage.relocation.linked"
+    return ""
 
 
-#: 容器部署在宿主机上迁移数据目录的几步：每步一句说明加一条命令。命令按仓库的 compose.yaml 写，
+def availability(config) -> tuple[bool, str]:
+    """这份部署能不能在设置页迁移数据目录；不能时说清为什么、该怎么手动做（zh-CN 原文）。"""
+    code = blocked(config)
+    return not code, _phrase(code) if code else ""
+
+
+#: 容器部署在宿主机上迁移数据目录的几步：每步一句说明（`labels.dataStorage.dockerStep.<id>`）加一条命令；
+#: 命令里有要换成实际值的占位名时，命令本身也在语言资源里（`<id>Command`）。命令按仓库的 compose.yaml 写，
 #: 数据卷名带 compose 项目名前缀，第一步先查出来。
 DOCKER_STEPS = (
-    ("查出数据卷的名字（以 _peach-data 结尾）", "docker volume ls"),
-    ("在 compose.yaml 所在目录停止 Peach", "docker compose down"),
-    ("把数据卷复制到新文件夹；新文件夹要让 UID 1000 可写",
-     "docker run --rm -v <数据卷名>:/from -v <新文件夹>:/to alpine cp -a /from/. /to/"),
-    ("把 compose.yaml 里的 peach-data:/data 改成 <新文件夹>:/data，再启动；确认一切正常前不要删除旧数据卷",
-     "docker compose up -d"),
+    ("volume", "docker volume ls"),
+    ("stop", "docker compose down"),
+    ("copy", None),
+    ("edit", "docker compose up -d"),
 )
 
 
@@ -486,7 +519,13 @@ def manual_steps() -> list[dict[str, str]]:
     """设置页不能迁移时，给出的手动步骤。目前只有容器有。"""
     if os.environ.get("PEACH_DISTRIBUTION") != "docker":
         return []
-    return [{"text": text, "command": command} for text, command in DOCKER_STEPS]
+    steps = []
+    for step, command in DOCKER_STEPS:
+        code = f"labels.dataStorage.dockerStep.{step}"
+        row = {"id": step, "text": _phrase(code), "text_code": code}
+        row.update({"command": command} if command else _coded(code + "Command", key="command"))
+        steps.append(row)
+    return steps
 
 
 def _vacant(folder: Path) -> bool:
@@ -496,7 +535,9 @@ def _vacant(folder: Path) -> bool:
         return True
     if len(entries) != 1 or entries[0].name != "state" or not entries[0].is_dir():
         return False
-    return [path.name for path in entries[0].iterdir()] == [settings_file.DATA_ROOT_LOCATION]
+    if entries[0].is_symlink() or entries[0].is_junction():
+        return False
+    return all(path.name == settings_file.DATA_ROOT_LOCATION for path in entries[0].iterdir())
 
 
 def _existing_ancestor(path: Path) -> Path:
@@ -584,9 +625,8 @@ def _record(root: Path, **fields) -> None:
 
 def request(config, raw: object) -> dict:
     """校验并写下迁移请求，由托盘接手。返回给页面的回执。"""
-    available, message = availability(config)
-    if not available:
-        raise ValueError(message)
+    if code := blocked(config):
+        raise UserValueError(code)
     from . import standalone_update
     if standalone_update.public().get("state") in standalone_update.ACTIVE | {"ready"}:
         raise UserValueError("errors.dataStorage.updateRunning")
@@ -604,8 +644,7 @@ def request(config, raw: object) -> dict:
                                             "requested_at": time.time()}, ensure_ascii=False))
     headless = os.environ.get("PEACH_HEADLESS_MANAGED") == "1"
     return {"accepted": True, "target": str(target),
-            "message": "正在迁移数据目录，服务会暂停，完成后自动恢复，稍后刷新页面。" if headless
-            else "正在迁移数据目录，Peach 将暂时退出，完成后自动重新打开。"}
+            **message_fields("labels.dataStorage.relocatingHeadless" if headless else "labels.dataStorage.relocating")}
 
 
 def snapshot(config) -> dict:
@@ -619,7 +658,7 @@ def snapshot(config) -> dict:
         free = total = None
     drive = PureWindowsPath(str(root)).drive.casefold()
     system = os.environ.get("SystemDrive", "C:").casefold()
-    available, message = availability(config)
+    reason = blocked(config)
     usage = read_usage(config)
     categories = None
     if usage is not None:
@@ -640,7 +679,8 @@ def snapshot(config) -> dict:
             "managed_cache_bytes": usage.get('managed_cache_bytes'),
             "external_cache_bytes": usage.get('external_cache_bytes')},
         "job": JOBS.snapshot(),
-        "relocation": {"available": available, "message": message, "steps": manual_steps(),
+        "relocation": {"available": not reason, **(_coded(reason) if reason else {"message": ""}),
+                       "steps": manual_steps(),
                        "last": read_result(config)},
     }
 
@@ -671,14 +711,14 @@ def poll(tray) -> None:
         atomic_write_text(path, json.dumps(dict(data, token=token), ensure_ascii=False))
         process = _spawn([*_program_command(), *_helper_arguments(path, os.getpid())])
         update_tasks.transfer(database, token, process.pid)
-        _notify(tray, "正在迁移数据目录，Peach 将暂时退出，完成后自动重新打开。")
+        _notify(tray, "labels.dataStorage.relocating")
         tray.exit(reason="data-relocation")
     except Exception as exc:
         if token:
             update_tasks.release(database, token)
         path.unlink(missing_ok=True)
-        _record(config.data_root, state="error", message=f"未能开始迁移：{exc}")
-        _notify(tray, f"数据目录未能迁移：{exc}")
+        _record(config.data_root, state="error", **_coded("labels.dataStorage.startFailed", {"error": nested_message(exc)}))
+        _notify(tray, "labels.dataStorage.notRelocated", {"error": nested_message(exc)})
     finally:
         tray._action_lock.release()
 
@@ -714,17 +754,17 @@ def poll_headless(stop: Callable[[], None], restart: Callable[[dict[str, str]], 
         if token:
             update_tasks.release(database, token)
         path.unlink(missing_ok=True)
-        _record(config.data_root, state="error", message=f"未能开始迁移：{exc}")
+        _record(config.data_root, state="error", **_coded("labels.dataStorage.startFailed", {"error": nested_message(exc)}))
         return True
     stop()
     apply(path, None, start=lambda _program, environment: restart(environment))
     return True
 
 
-def _notify(tray, message: str) -> None:
-    """托盘气泡只是顺带告知；有的平台不支持，不能让它打断迁移流程。"""
+def _notify(tray, code: str, params: dict | None = None) -> None:
+    """托盘气泡只是顺带告知，跟本机语言；有的平台不支持，不能让它打断迁移流程。"""
     try:
-        tray.icon.notify(message, "Peach")
+        tray.icon.notify(_phrase(code, params, interface_text.local_language()), "Peach")
     except Exception:
         pass
 
@@ -801,7 +841,7 @@ def _shell_copy(source: Path, target: Path) -> None:
     copy, no_confirmation, simple_progress, no_confirm_mkdir, no_error_ui = 2, 0x10, 0x100, 0x200, 0x400
     operation = Operation(None, copy, str(source / "*") + "\0", str(target) + "\0",
                           no_confirmation | simple_progress | no_confirm_mkdir | no_error_ui,
-                          False, None, "正在迁移 Peach 数据")
+                          False, None, _phrase("labels.dataStorage.copyTitle", None, interface_text.local_language()))
     code = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(operation))
     if operation.fAnyOperationsAborted:
         raise UserRuntimeError("errors.dataStorage.migrationCanceled")
@@ -883,11 +923,142 @@ class MovedWithoutRewrite(UserFacingError, RuntimeError):
     """数据已经到了新位置并记下了位置，只是账本里的路径没改写成。迁移算完成，原因要告诉人。"""
 
 
+class MovedWithoutLocator(UserFacingError, RuntimeError):
+    """数据已迁移，位置暂由待恢复记录指向。"""
+
+
+@dataclass(frozen=True)
+class Relocation:
+    source: Path
+    target: Path
+    bootstrap: Path
+    database: Path
+    identity: str
+
+    def payload(self) -> dict:
+        return {"source": str(self.source), "target": str(self.target), "bootstrap": str(self.bootstrap),
+                "database": str(self.database), "identity": self.identity}
+
+    def records(self) -> tuple[Path, ...]:
+        return tuple(dict.fromkeys(settings_file.relocation_record(root)
+                                   for root in (self.source, self.target, self.bootstrap)))
+
+    def lock(self) -> FileLock:
+        return FileLock(self.records()[0].with_suffix(".lock"))
+
+
+def _read_relocation(record: Path) -> Relocation | None:
+    try:
+        saved = json.loads(record.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    try:
+        move = Relocation(*(Path(saved[name]) for name in ("source", "target", "bootstrap", "database")),
+                          uuid.UUID(saved["identity"]).hex)
+        roots = (move.source, move.target, move.bootstrap)
+        if (not all(root.is_absolute() for root in roots) or move.source.is_relative_to(move.target)
+                or move.target.is_relative_to(move.source) or move.database.is_absolute()
+                or ".." in move.database.parts or move.database.name != "ledger.db"
+                or record not in move.records()):
+            raise ValueError
+    except (KeyError, ValueError, TypeError, AttributeError):
+        raise settings_file.SettingsFileError("errors.settingsFile.locatorInvalid",
+                                              {"locator": str(record)}) from None
+    return move
+
+
+def _relocation_id(root: Path) -> str:
+    try:
+        return (root / RELOCATION_PROOF).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
+
+
+def _clear_relocation(move: Relocation, root: Path) -> None:
+    """先撤外部记录，最后撤随目录移动的标识；再中断时剩余入口仍能复核身份。"""
+    for record in move.records():
+        if _read_relocation(record) == move:
+            record.unlink()
+    (root / RELOCATION_PROOF).unlink(missing_ok=True)
+
+
+def _point_relocated(move: Relocation, *, record_rewrite: bool) -> None:
+    try:
+        if record_rewrite:
+            atomic_write_text(move.target / RELOCATION_PROOF, move.identity + PATHS_REWRITTEN)
+        _point(move.source, move.target, move.bootstrap)
+        _clear_relocation(move, move.target)
+    except OSError as exc:
+        raise MovedWithoutLocator("errors.settingsFile.locatorUnreadable", {
+            "locator": str(exc.filename or move.source / "state" / settings_file.DATA_ROOT_LOCATION),
+            "error": nested_message(exc),
+        }) from exc
+
+
+def recover_relocation(root: Path, record: Path) -> Path:
+    """启动时核对迁移标识，按同卷改名的实际结果接回已确认的目录。"""
+    root = root.resolve()
+    try:
+        move = _read_relocation(record)
+        if move is None:
+            return root
+        with move.lock():
+            if _read_relocation(record) != move:
+                return root
+            if (root == move.bootstrap and root not in (move.source, move.target)
+                    and root.is_dir() and not _vacant(root)):
+                return root
+            original = _relocation_id(move.source) == move.identity
+            target_id = _relocation_id(move.target)
+            rewritten = target_id == move.identity + PATHS_REWRITTEN
+            relocated = target_id == move.identity or rewritten
+            if original == relocated or (relocated and move.source.is_dir() and not _vacant(move.source)):
+                raise settings_file.SettingsFileError("errors.settingsFile.locatorInvalid", {"locator": str(record)})
+            if original:
+                _clear_relocation(move, move.source)
+                return move.source if root == move.target else root
+            database = (move.target / move.database).resolve()
+            if not database.is_relative_to(move.target):
+                raise settings_file.SettingsFileError("errors.settingsFile.locatorInvalid", {"locator": str(record)})
+            if not rewritten:
+                rewrite_ledger_paths(database, move.source, move.target)
+            try:
+                _point_relocated(move, record_rewrite=not rewritten)
+            except MovedWithoutLocator as exc:
+                LOGGER.warning("Data relocation locators could not be published: %s", exc)
+            return move.target
+    except (OSError, ValueError, sqlite3.Error, UserRuntimeError) as exc:
+        raise settings_file.SettingsFileError("errors.settingsFile.locatorUnreadable",
+                                              {"locator": str(record), "error": nested_message(exc)}) from exc
+
+
+def _relocate_same_volume(move: Relocation) -> None:
+    move.target.parent.mkdir(parents=True, exist_ok=True)
+    with move.lock():
+        atomic_write_text(move.source / RELOCATION_PROOF, move.identity)
+        encoded = json.dumps(move.payload(), ensure_ascii=False)
+        for record in move.records():
+            atomic_write_text(record, encoded)
+        _rename(move.source, move.target)
+        try:
+            rewrite_ledger_paths(move.target / move.database, move.source, move.target)
+        except Exception as exc:
+            try:
+                _rename(move.target, move.source)
+            except OSError:
+                # 改不回去时数据仍在新位置。保留旧行为，公布位置并说明路径改写结果。
+                _point_relocated(move, record_rewrite=False)
+                raise MovedWithoutRewrite("errors.dataStorage.pathsNotRewritten", {"error": nested_message(exc)}) from exc
+            _clear_relocation(move, move.source)
+            raise
+        _point_relocated(move, record_rewrite=True)
+
+
 def relocate(config, target: Path, *, bootstrap: Path,
              copy: Callable[[Path, Path], None] | None = None) -> bool:
     """把整个数据目录搬到 `target` 并改写账本路径、记下位置。返回原目录是否还要删除（跨卷复制）。
 
-    失败时抛出异常，原目录保持可用：同卷改名会改回去，跨卷复制会删掉新位置已复制的部分。
+    同卷在改名前保存恢复记录，跨卷复制失败时删掉新位置已复制的部分。
     """
     source = config.data_root.resolve()
     database = config.directory("database").resolve().relative_to(source) / "ledger.db"
@@ -899,19 +1070,11 @@ def relocate(config, target: Path, *, bootstrap: Path,
         if same_volume:
             target.rmdir()
     if same_volume:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        _rename(source, target)
-        try:
-            rewrite_ledger_paths(target / database, source, target)
-        except Exception as exc:
-            try:
-                _rename(target, source)
-            except OSError:
-                # 改不回去时数据已经整个在新位置：照样记下位置，否则下次启动会进首次设置页。
-                _point(source, target, bootstrap)
-                raise MovedWithoutRewrite("errors.dataStorage.pathsNotRewritten", {"error": str(exc)}) from exc
-            raise
-        copied = False
+        bootstrap = bootstrap.resolve()
+        if bootstrap.is_dir() and not _vacant(bootstrap):
+            bootstrap = source
+        _relocate_same_volume(Relocation(source, target, bootstrap, database, uuid.uuid4().hex))
+        return False
     else:
         expected = count_files(source)
         # 请求时按上次统计查过一次余量；托盘退出、任务暂停之后这里按实际大小再查一次。
@@ -954,17 +1117,23 @@ def _startup(config) -> dict | None:
     return state if state.get("available") else None
 
 
-def _restore_startup(config, state: dict | None) -> str:
-    """按迁移前的开关在新位置重写开机自启与桌面图标；失败只提示，不影响迁移结果。"""
+def _restore_startup(config, state: dict | None) -> dict | None:
+    """按迁移前的开关在新位置重写开机自启与桌面图标；失败只提示（一条备注），不影响迁移结果。"""
     if not state or not (state.get("enabled") or state.get("desktop")):
-        return ""
+        return None
     from . import desktop_startup
     try:
         desktop_startup.save(config, enabled=bool(state["enabled"]), silent=bool(state["silent"]),
                              desktop=bool(state.get("desktop")))
     except Exception as exc:
-        return f"开机自启与桌面图标未能更新（{exc}），请在设置页重新打开"
-    return ""
+        return {"code": "labels.dataStorage.startupNotUpdated", "params": {"error": nested_message(exc)}}
+    return None
+
+
+def _notes(notes: list) -> dict:
+    """迁移回执的备注：`notes` 是 zh-CN 原文，`note_codes` 是同序的 `{code, params}`。"""
+    kept = [note for note in notes if note]
+    return {"notes": [_phrase(note["code"], note["params"]) for note in kept], "note_codes": kept}
 
 
 def apply(request_path: Path, wait_pid: int | None, *, environ: dict[str, str] | None = None,
@@ -1008,25 +1177,25 @@ def apply(request_path: Path, wait_pid: int | None, *, environ: dict[str, str] |
         bootstrap = _bootstrap(environ)
         try:
             copied = relocate(old, target, bootstrap=bootstrap, copy=copy)
-        except MovedWithoutRewrite as exc:
-            notes.append(str(exc))
+        except (MovedWithoutRewrite, MovedWithoutLocator) as exc:
+            notes.append({"code": exc.code, "params": exc.params})
         final = target
     except Exception as exc:
         Path(request_path).unlink(missing_ok=True)
         if old is not None:
             notes.append(_restore_startup(old, startup))
+        # 备注不再拼进 `message`，页面把它们接在原因后面显示。
         _record(source, state="error", source=str(source), target=str(target_raw),
-                message="；".join(filter(None, [f"数据目录未迁移，仍在原位置：{exc}", *notes])))
+                **_coded("labels.dataStorage.notMoved", {"error": nested_message(exc)}), **_notes(notes))
         _start_tray(dict(environ, PEACH_DATA_ROOT=str(source)), start)
         return 1
     try:
         new = settings_file.load_config(environ=dict(environ, PEACH_DATA_ROOT=str(final)))
         notes.append(_restore_startup(new, startup))
     except Exception as exc:
-        notes.append(f"开机自启与桌面图标未能更新（{exc}），请在设置页重新打开")
-    message = "数据目录已迁移"
-    _record(final, state="done", source=str(source), target=str(final), message=message,
-            notes=[note for note in notes if note], leftovers=0)
+        notes.append({"code": "labels.dataStorage.startupNotUpdated", "params": {"error": nested_message(exc)}})
+    message = _coded("labels.dataStorage.moved")
+    _record(final, state="done", source=str(source), target=str(final), **message, **_notes(notes), leftovers=0)
     _start_tray(dict(environ, PEACH_DATA_ROOT=str(final)), start)
     if copied:
         # 新托盘只读新位置，原目录这时才删：删几十 GB 要几分钟，不让人对着没有托盘的桌面等。
@@ -1035,9 +1204,9 @@ def apply(request_path: Path, wait_pid: int | None, *, environ: dict[str, str] |
         except OSError:
             leftovers = -1
         if leftovers:
-            notes.append(f"原位置还有文件未能删除，确认新位置一切正常后可手动删除：{source}")
-        _record(final, state="done", source=str(source), target=str(final), message=message,
-                notes=[note for note in notes if note], leftovers=leftovers)
+            notes.append({"code": "labels.dataStorage.leftovers", "params": {"path": str(source)}})
+        _record(final, state="done", source=str(source), target=str(final), **message, **_notes(notes),
+                leftovers=leftovers)
     return 0
 
 

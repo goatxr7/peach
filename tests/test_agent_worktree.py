@@ -13,6 +13,8 @@ from pathlib import Path
 from threading import Event
 from unittest import mock
 
+import psutil
+
 from scripts import agent_worktree, check_public_text, release_tag, test_evidence
 from scripts.agent_worktree import (
     WorkspaceError, _git, _lines, create, integrate, processes_under, prune, ready,
@@ -23,6 +25,15 @@ from support.gitrepo import seed_repository
 #: 仓库里版本化的 git hook，测试原样装进临时仓库。
 HOOKS = Path(__file__).resolve().parents[1] / agent_worktree.HOOKS_PATH
 AUTHOR = "Co-Authored-By: Codex (GPT-6) <noreply@openai.com>"
+MAINTAINER = sorted(agent_worktree.co_author.MAINTAINER_MAILS)[0]
+
+
+def process_tree_ids(process: subprocess.Popen) -> set[int]:
+    """包含 Windows venv 启动器后面的解释器进程。"""
+    try:
+        return {process.pid, *(child.pid for child in psutil.Process(process.pid).children(recursive=True))}
+    except psutil.Error:
+        return {process.pid}
 
 
 def install_commit_hooks(repo: Path) -> None:
@@ -32,9 +43,14 @@ def install_commit_hooks(repo: Path) -> None:
     sources += [HOOKS.parent / name for name in
                 ("check_commit_message.py", "check_readme_impact.py", "co_author.py")
                 if (HOOKS.parent / name).is_file()]
+    # 钩子的报错按本机语言渲染（`peach.interface_text.dev`），连同它读的语言资源一起装进去。
+    package = HOOKS.parents[1] / "src" / "peach"
+    sources += [package / name for name in ("interface_text.py", "project_root.py", "system_language.py")]
+    sources += sorted((HOOKS.parent / "locales").glob("*/dev.json"))
     for source in sources:
         relative = source.relative_to(HOOKS.parent.parent)
         target = repo / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
         target.chmod(0o755)
         _git(repo, "add", relative.as_posix())
@@ -82,6 +98,12 @@ class _WorktreeCase(unittest.TestCase):
         self.verification = mock.patch.object(agent_worktree, "require_verified")
         self.verification.start()
         self.addCleanup(self.verification.stop)
+        # 两处向 GitHub 取数的核对各有专门用例；其余用例不联网。
+        self.failed_test = mock.patch.object(agent_worktree, "require_test_not_failed")
+        self.published = mock.patch.object(agent_worktree, "_published_text", return_value="not_found")
+        for patcher in (self.failed_test, self.published):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         if self.mock_pull_request:
             pull_request = mock.patch.object(agent_worktree, "require_pull_request", side_effect=
                 lambda worker, branch, target, head: {"url": "https://github.com/example/peach/pull/1",
@@ -215,6 +237,19 @@ class AgentWorktreeTests(_WorktreeCase):
         self.assertIn("worker.txt", merged["files"])
         self.assertEqual((self.repo / "worker.txt").read_text(encoding="utf-8"), "worker\n")
 
+    def test_create_reports_unregistered_directories_left_in_the_worktree_root(self):
+        """回收后留在落点里的旧目录在开工时报出；登记过的工作树和别的仓库的工作树不算。"""
+        landing = self.root / "peach-worktrees"
+        stale = landing / "stale-copy"
+        stale.mkdir(parents=True)
+        (stale / "notes.txt").write_text("left behind\n", encoding="utf-8")
+        other = seed_repository(self.root / "other", {"tracked.txt": "base\n"}, "base")
+        _git(other, "worktree", "add", "-b", "side", str(landing / "other-side"), "HEAD")
+        first = create(self.repo, "Claude", "first task")
+        second = create(self.repo, "Claude", "second task")
+        self.assertEqual(Path(first["path"]).parent, landing)
+        self.assertEqual(second["unregistered"], [str(stale)])
+
     def test_ready_rejects_dirty_worker(self):
         result = create(self.repo, "Codex", "dirty task", self.root / "worktrees")
         worker = Path(result["path"])
@@ -296,6 +331,114 @@ class QueuedRebaseTests(_WorktreeCase):
         self.assertIsNone(integrate(self.repo, docs)["refreshed"], "文档集成不持全量锁，不在锁内补验")
         self.verify.assert_not_called()
 
+    def on_main(self, path: str, text: str, message: str) -> None:
+        (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (self.repo / path).write_text(text, encoding="utf-8")
+        _git(self.repo, "add", path)
+        _git(self.repo, "commit", "-m", message)
+
+    def test_bundles_built_on_both_sides_are_rebuilt_from_the_merged_sources(self):
+        """两边都改了前端产物：rebase 后照合并的源码重建一次并补提交，不再交人逐行合并。"""
+        self.on_main("web/dist/app.js", "base\n", "build(web): 产物")
+        worker, branch = self.worker("bundle", "web/dist/app.js", "worker build\n")
+        (worker / "frontend").mkdir()
+        (worker / "frontend/page.ts").write_text("worker\n", encoding="utf-8")
+        _git(worker, "add", "frontend/page.ts")
+        _git(worker, "commit", "-m", "fix(web): 工作者源码", "-m", AUTHOR)
+        _git(worker, "push", "-q", "origin", branch)
+        self.on_main("web/dist/app.js", "main build\n", "build(web): 主线产物")
+        run = subprocess.run
+        built = []
+
+        def build(command, *args, **kwargs):
+            if command[1:3] != ["--prefix", "frontend"]:
+                return run(command, *args, **kwargs)
+            built.append(command[3:])
+            if command[3] == "run":
+                (worker / "web/dist/app.js").write_text("merged build\n", encoding="utf-8")
+                (worker / "web/dist/chunk.js").write_text("new chunk\n", encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0)
+        with mock.patch.object(agent_worktree.subprocess, "run", side_effect=build):
+            report = integrate(self.repo, branch)
+        self.assertEqual(built, [["ci"], ["run", "build", "--silent"]])
+        self.assertEqual((self.repo / "web/dist/app.js").read_text(encoding="utf-8"), "merged build\n")
+        self.assertTrue((self.repo / "web/dist/chunk.js").is_file())
+        rebuilt = _git(worker, "log", "-1", "--format=%s%n%(trailers:key=Co-Authored-By,valueonly)").stdout
+        self.assertEqual(rebuilt.split(), ["build(web):", "按主线重建前端产物", *AUTHOR.split()[1:]])
+        self.assertEqual(report["refreshed"]["to"], _git(worker, "rev-parse", "HEAD").stdout.strip())
+        self.verify.assert_called_once_with(self.repo, worker, frontend=False)
+
+    def test_a_failed_rebuild_and_overlapping_sources_merge_nothing(self):
+        self.on_main("web/dist/app.js", "base\n", "build(web): 产物")
+        worker, branch = self.worker("broken-bundle", "web/dist/app.js", "worker build\n")
+        self.on_main("web/dist/app.js", "main build\n", "build(web): 主线产物")
+        master = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        run = subprocess.run
+        with mock.patch.object(agent_worktree.subprocess, "run", side_effect=lambda command, *args, **kwargs:
+                               subprocess.CompletedProcess(command, 1) if command[1:3] == ["--prefix", "frontend"]
+                               else run(command, *args, **kwargs)), \
+                self.assertRaisesRegex(WorkspaceError, "integrate-rebuild.log"):
+            integrate(self.repo, branch)
+        self.assertEqual(_git(self.repo, "rev-parse", "HEAD").stdout.strip(), master)
+        self.verify.assert_not_called()
+        _, sources = self.worker("same-source", "tracked.txt", "worker\n")
+        (self.repo / "tracked.txt").write_text("main moved\n", encoding="utf-8")
+        commit(self.repo, "main moved")
+        with self.assertRaisesRegex(WorkspaceError, "same-file review required: tracked.txt"):
+            integrate(self.repo, sources)
+
+    def test_a_changelog_merged_by_union_keeps_both_entries_without_review(self):
+        head = "## [Unreleased]\n\n### Fixed / 修复\n\n"
+        self.on_main(".gitattributes", "CHANGELOG.md merge=union\n", "chore: 合并方式")
+        self.on_main("CHANGELOG.md", head, "docs: 变更日志")
+        worker, branch = self.worker("entry", "CHANGELOG.md", head + "- worker entry\n")
+        (worker / "worker.txt").write_text("worker\n", encoding="utf-8")
+        _git(worker, "add", "worker.txt")
+        _git(worker, "commit", "-m", "fix(tooling): 工作者代码")
+        _git(worker, "push", "-q", "origin", branch)
+        self.on_main("CHANGELOG.md", head + "- main entry\n", "docs(changelog): 主线条目")
+        self.assertIsNotNone(integrate(self.repo, branch)["refreshed"], "代码分支在锁内 rebase，变更日志不挡")
+        merged = (self.repo / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("- worker entry\n", merged)
+        self.assertIn("- main entry\n", merged)
+        self.assertNotIn("<<<<<<<", merged)
+
+    #: 定版后空着的未发布节，以及主线、分支各自往里写的分组和两边并起来该有的样子。
+    EMPTY = "## [Unreleased]\n\n## [0.1.0] - 2026-11-01\n"
+    WORKER_GROUPS = "### Added / 新增\n\n- worker added\n\n### Fixed / 修复\n\n- worker fixed\n\n## [0.1.0]"
+    MAIN_GROUPS = "### Changed / 变更\n\n- main changed\n\n### Fixed / 修复\n\n- main fixed\n\n## [0.1.0]"
+    TIDY = ("## [Unreleased]\n\n### Added / 新增\n\n- worker added\n\n### Changed / 变更\n\n- main changed\n\n"
+            "### Fixed / 修复\n\n- main fixed\n- worker fixed\n\n## [0.1.0] - 2026-11-01\n")
+
+    def changelog_on_both_sides(self, name: str, path: str) -> tuple[Path, str]:
+        self.on_main(".gitattributes", "CHANGELOG.md merge=union\n", "chore: 合并方式")
+        self.on_main("CHANGELOG.md", self.EMPTY, "docs: 变更日志")
+        worker, branch = self.worker(name, path, "worker\n")
+        (worker / "CHANGELOG.md").write_text(self.EMPTY.replace("## [0.1.0]", self.WORKER_GROUPS), encoding="utf-8")
+        _git(worker, "add", "CHANGELOG.md")
+        _git(worker, "commit", "-m", f"docs(changelog): {name}", "-m", AUTHOR)
+        _git(worker, "push", "-q", "origin", branch)
+        self.on_main("CHANGELOG.md", self.EMPTY.replace("## [0.1.0]", self.MAIN_GROUPS), "docs(changelog): 主线条目")
+        return worker, branch
+
+    def test_groups_repeated_by_the_union_are_tidied_before_reverification(self):
+        """两边各往空的未发布节写分组：rebase 后并成一组再补验，主线上不留重复标题。"""
+        worker, branch = self.changelog_on_both_sides("groups", "worker.txt")
+        self.assertIsNotNone(integrate(self.repo, branch)["refreshed"])
+        self.assertEqual((self.repo / "CHANGELOG.md").read_text(encoding="utf-8"), self.TIDY)
+        tidied = _git(worker, "log", "-1", "--format=%s%n%(trailers:key=Co-Authored-By,valueonly)").stdout
+        self.assertEqual(tidied.split(), ["docs(changelog):", "合并未发布节的重复分组", *AUTHOR.split()[1:]])
+        self.verify.assert_called_once()
+
+    def test_a_documents_branch_folds_the_tidied_changelog_into_its_merge(self):
+        """文档分支不 rebase，并集合并发生在 merge 里：整理结果进同一个合并提交。"""
+        _, branch = self.changelog_on_both_sides("doc-groups", "README.md")
+        self.assertIsNone(integrate(self.repo, branch)["refreshed"])
+        self.assertEqual((self.repo / "CHANGELOG.md").read_text(encoding="utf-8"), self.TIDY)
+        self.assertEqual(_git(self.repo, "status", "--porcelain").stdout, "")
+        self.assertEqual(len(_git(self.repo, "log", "-1", "--format=%P").stdout.split()), 2)
+        self.assertRegex(_git(self.repo, "log", "-1", "--format=%s").stdout, r"^Merge branch ")
+
     def test_reverification_follows_the_test_entry_and_keeps_the_full_lock(self):
         self.verifier.stop()
         worker = self.root / "worker"
@@ -305,8 +448,9 @@ class QueuedRebaseTests(_WorktreeCase):
                                or subprocess.CompletedProcess(command, 0)):
             agent_worktree._verify_worker(self.repo, worker, frontend=True)
         commands = [command for command, _ in calls]
-        self.assertIn("scripts/test_environment.py", commands[0])
-        self.assertEqual(commands[1][-3:], ["--prefix", "frontend", "ci"])
+        # 先装前端依赖：环境准备会把与新锁文件对不上的旧 node_modules 拦下。
+        self.assertEqual(commands[0][-3:], ["--prefix", "frontend", "ci"])
+        self.assertIn("scripts/test_environment.py", commands[1])
         self.assertEqual(commands[2][1:], ["scripts/test_runner.py", "--scope", "auto", "--jobs", "auto",
                                            "--full-lock-held"])
         self.assertTrue(all(kwargs["cwd"] == worker for _, kwargs in calls))
@@ -418,6 +562,19 @@ class PullRequestIntegrationTests(_WorktreeCase):
         self.assertEqual(_git(self.repo, "log", "-1", "--format=%B").stdout.strip(),
                          f"Merge branch '{self.branch}' (#12)")
 
+    def test_fork_pull_request_is_resolved_from_the_worker_tracking_configuration(self):
+        fork_pr = {**self.pr, "isCrossRepository": True}
+        with self.github() as query:
+            query.side_effect = [
+                subprocess.CompletedProcess(["gh"], 1, "", "no pull requests found for branch"),
+                subprocess.CompletedProcess(["gh"], 0, json.dumps(fork_pr), ""),
+            ]
+            result = integrate(self.repo, self.branch)
+        first, second = [call.args[0] for call in query.call_args_list]
+        self.assertEqual(first[:4], ["gh", "pr", "view", self.branch])
+        self.assertEqual(second[:4], ["gh", "pr", "view", "--json"])
+        self.assertEqual(result["pull_request"]["head"], self.head)
+
     def test_issue_link_lines_in_the_body_follow_into_the_merge_commit(self):
         body = ("排查记录里顺带提到 #3，不算关联。\n\nRefs #45\r\n"
                 "  Refs peach-mitao/peach-roadmap#7\n"
@@ -443,6 +600,50 @@ class PullRequestIntegrationTests(_WorktreeCase):
             self.pr["headRefOid"] = _git(self.worker, "rev-parse", "HEAD").stdout.strip()
             with self.github(json.dumps({**self.pr, "body": "只修 ZZQ-101 的前缀。"})):
                 self.assertRaisesRegex(WorkspaceError, "提交 [0-9a-f]+（人物 2 个", integrate, self.repo, self.branch)
+
+    def test_a_fork_pull_request_committed_as_the_maintainer_is_refused(self):
+        """贡献者照 `git log` 把作者配成维护者时，本机集成和 CI 一样拒收；同仓库分支不查。"""
+        _git(self.worker, "-c", f"user.email={MAINTAINER}", "commit", "--allow-empty",
+             "-m", "fix(tooling): 冒用维护者身份")
+        self.pr["headRefOid"] = _git(self.worker, "rev-parse", "HEAD").stdout.strip()
+        with self.github(json.dumps({**self.pr, "isCrossRepository": True})):
+            self.assert_refused("作者是维护者")
+        with self.github(json.dumps({**self.pr, "isCrossRepository": False})):
+            integrate(self.repo, self.branch)
+        self.assertEqual((self.repo / "worker.txt").read_text(encoding="utf-8"), "worker\n")
+
+    def test_a_fork_pull_request_with_the_contributor_s_own_identity_integrates(self):
+        with self.github(json.dumps({**self.pr, "isCrossRepository": True})) as query:
+            integrate(self.repo, self.branch)
+        self.assertIn("isCrossRepository", query.call_args.args[0][-1])
+        self.assertEqual((self.repo / "worker.txt").read_text(encoding="utf-8"), "worker\n")
+
+    def test_a_pull_request_head_whose_latest_test_run_failed_is_not_merged(self):
+        """PR 头上最近一次 Test 已失败时拒收；通过、仍在跑、被取消、没有运行或取不到时照常合入。"""
+        self.failed_test.stop()
+        self.addCleanup(self.failed_test.start)
+        from scripts import ci_test_evidence
+
+        def runs(*rows):
+            return {"workflow_runs": [
+                {"id": index, "created_at": f"2026-11-25T0{index}:00:00Z", "status": status,
+                 "conclusion": conclusion, "html_url": f"https://github.com/example/peach/actions/runs/{index}"}
+                for index, (status, conclusion) in enumerate(rows, 1)]}
+        with mock.patch.object(ci_test_evidence, "repository", return_value="example/peach"), \
+                mock.patch.object(ci_test_evidence, "api") as api:
+            api.return_value = runs(("completed", "success"), ("completed", "failure"))
+            with self.github():
+                self.assert_refused("runs/2")
+            self.assertIn(f"head_sha={self.head}", api.call_args.args[1])
+            for allowed in (runs(("completed", "failure"), ("completed", "success")),
+                            runs(("completed", "failure"), ("in_progress", None)),
+                            runs(("completed", "cancelled")), runs()):
+                api.return_value = allowed
+                agent_worktree.require_test_not_failed(self.worker, self.head)
+            api.side_effect = subprocess.CalledProcessError(1, ["gh"])
+            with self.github():
+                integrate(self.repo, self.branch)
+        self.assertEqual((self.repo / "worker.txt").read_text(encoding="utf-8"), "worker\n")
 
     def test_insider_terms_in_the_pr_body_are_refused_but_commit_messages_may_name_the_tooling(self):
         with mock.patch.object(check_public_text, "load_library", return_value=None):
@@ -544,10 +745,48 @@ class PreflightTests(_WorktreeCase):
         with self.assertRaisesRegex(WorkspaceError, "dirty"):
             agent_worktree.preflight(worker)
         path.write_text("VALUE = 1\n", encoding="utf-8")
+        self.assertEqual(agent_worktree.preflight(worker)["behind"], 0)
+
+    def test_a_newer_target_is_reported_and_left_for_integration_to_rebase(self):
+        """落后目标分支不挡预检与 ready，回执写明落后几个提交；合入前的核验仍要求已纳入。"""
+        worker = self.worker()
         (self.repo / "tracked.txt").write_text("parallel\n", encoding="utf-8")
         commit(self.repo, "docs(tooling): 并行变更")
+        for report in (agent_worktree.preflight(worker), ready(worker)):
+            self.assertEqual((report["ok"], report["behind"]), (True, 1))
+            self.assertIn("integrate", report["note"])
+            self.assertEqual(report["files"], ["src/peach/module.py"])
+        self.assertTrue(agent_worktree.require_verified.call_args.kwargs["allow_behind"])
         with self.assertRaisesRegex(WorkspaceError, "已前进"):
-            agent_worktree.preflight(worker)
+            agent_worktree.require_metadata(worker, "master")
+        self.assertEqual(agent_worktree.require_metadata(worker, "master", allow_behind=True),
+                         _git(worker, "rev-parse", "HEAD").stdout.strip())
+
+    def test_ready_checks_the_published_pull_request_body_before_integration_does(self):
+        worker = self.worker()
+        self.published.stop()
+        body = "合批验证：两处反馈修复。"
+        answers = iter([subprocess.CompletedProcess(["gh"], 0, body, ""),
+                        subprocess.CompletedProcess(["gh"], 1, "", "no pull requests found for branch"),
+                        OSError("gh 不在 PATH")])
+        run = subprocess.run
+
+        def call(command, *args, **kwargs):
+            if command[0] != "gh":
+                return run(command, *args, **kwargs)
+            answer = next(answers)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        try:
+            with mock.patch.object(agent_worktree.subprocess, "run", side_effect=call), \
+                    mock.patch.object(check_public_text, "load_library", return_value=None):
+                with self.assertRaisesRegex(WorkspaceError, "内部用语"):
+                    ready(worker)
+                self.assertEqual(ready(worker)["pull_request"], "not_found")
+                self.assertEqual(ready(worker)["pull_request"], "unavailable")
+        finally:
+            self.published.start()
 
 
 class MasterCommitGuardTests(_WorktreeCase):
@@ -715,6 +954,55 @@ class PruneTests(_WorktreeCase):
                          _git(self.repo, "branch", "--list", "agent/codex/reclaimable").stdout,
                          "已并入的分支也应一并删掉")
 
+    def test_branch_closeout_archives_session_files_and_leaves_other_worktrees(self):
+        worker = self._integrated("closeout")
+        other = self._integrated("another")
+        report_file = worker / "build" / "report.md"
+        report_file.parent.mkdir()
+        report_file.write_text("复盘报告\n", encoding="utf-8")
+        args = ["agent_worktree.py", "--repo", str(self.repo), "prune",
+                "--branch", "agent/codex/closeout", "--apply"]
+        output = io.StringIO()
+        with mock.patch.object(sys, "argv", args), redirect_stdout(output):
+            self.assertEqual(agent_worktree.main(), 0)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["reclaimed"], [str(worker)])
+        self.assertFalse(worker.exists())
+        self.assertTrue(other.is_dir())
+        archive = Path(report["archived"][0]["to"])
+        self.assertEqual((archive / report_file.name).read_text(encoding="utf-8"), "复盘报告\n")
+
+    def test_git_status_failure_keeps_the_worktree_and_its_session_files(self):
+        worker = self._integrated("status-failed")
+        report_file = worker / "build" / "report.md"
+        report_file.parent.mkdir()
+        report_file.touch()
+        git = agent_worktree._git
+
+        def fail_status(repo, *args, **kwargs):
+            if repo == worker and args[:1] == ("status",):
+                return_code = subprocess.CompletedProcess(args, 128, "", "index is unreadable")
+                if kwargs.get("check", True):
+                    raise WorkspaceError(return_code.stderr)
+                return return_code
+            return git(repo, *args, **kwargs)
+
+        with mock.patch.object(agent_worktree, "_git", side_effect=fail_status):
+            report = prune(self.repo, apply=True, worker_branch="agent/codex/status-failed")
+        self.assertEqual(report["reclaimed"], [])
+        self.assertEqual(report["archived"], [])
+        self.assertEqual([row["path"] for row in report["failed"]], [str(worker)])
+        self.assertIn("index is unreadable", report["failed"][0]["why"])
+        self.assertTrue(report_file.is_file())
+
+    def test_worktree_missing_its_git_pointer_is_reported_as_unverified(self):
+        worker = self._integrated("missing-git-pointer")
+        (worker / ".git").unlink()
+        report = prune(self.repo)
+        self.assertEqual(report["reclaimed"], [])
+        self.assertEqual([row["path"] for row in report["failed"]], [str(worker)])
+        self.assertTrue(worker.is_dir())
+
     def test_a_worktree_with_files_under_build_is_kept_even_when_clean_and_merged(self):
         """`build/` 被 Git 忽略，`status` 看不见它；里面却是会话的日志、报告和派单，删了没有备份。"""
         (self.repo / ".git" / "info").mkdir(exist_ok=True)
@@ -730,15 +1018,21 @@ class PruneTests(_WorktreeCase):
     def test_a_worktree_a_process_is_working_in_is_kept(self):
         """会话、终端或预览服务还开在里面的工作树不回收：分支合入了，人还在用。"""
         worker = self._integrated("in-use")
-        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], cwd=worker)
+        report_file = worker / "build" / "session.txt"
+        report_file.parent.mkdir()
+        report_file.touch()
+        process = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                                   cwd=worker, stdin=subprocess.PIPE)
         try:
-            report = prune(self.repo, apply=True)
+            report = prune(self.repo, apply=True, worker_branch="agent/codex/in-use")
+            pids = process_tree_ids(process)
         finally:
-            process.kill()
-            process.wait(timeout=15)
+            process.communicate(timeout=15)
         self.assertTrue(worker.is_dir())
+        self.assertTrue(report_file.is_file())
+        self.assertEqual(report["archived"], [])
         why = next(row["why"] for row in report["kept"] if row["path"] == str(worker))
-        self.assertIn(str(process.pid), why)
+        self.assertTrue(any(f"PID {pid}" in why for pid in pids), why)
 
     def test_a_dirty_worktree_is_refused_even_when_its_branch_is_merged(self):
         """分支已合入不等于工作区里没东西。
@@ -946,11 +1240,41 @@ class IdleWorktreeTests(_WorktreeCase):
         modules = worker / "frontend" / "node_modules" / "left-pad"
         modules.mkdir(parents=True)
         (modules / "index.js").write_text("module.exports = 1\n", encoding="utf-8")
+        root_modules = worker / "node_modules"
+        root_modules.mkdir()
+        for manifest in (worker / "package.json", worker / "package-lock.json", root_modules / ".package-lock.json"):
+            manifest.write_text("{}", encoding="utf-8")
         self._age(worker)
         report = prune(self.repo, apply=True)
         self.assertTrue((worker / "worker.txt").is_file())
         self.assertFalse((worker / "frontend" / "node_modules").exists())
-        self.assertEqual(report["slimmed"], [str(worker / "frontend" / "node_modules")])
+        self.assertFalse(root_modules.exists())
+        self.assertEqual(report["slimmed"], [str(worker / "frontend" / "node_modules"), str(root_modules)])
+
+    def test_an_idle_worktree_keeps_root_dependencies_without_install_evidence(self):
+        worker = self._created("custom-root-deps")
+        local_modules = worker / "node_modules"
+        local_modules.mkdir()
+        (local_modules / "manual.txt").touch()
+        self._age(worker)
+        report = prune(self.repo, apply=True)
+        self.assertEqual(report["slimmed"], [])
+        self.assertTrue((local_modules / "manual.txt").is_file())
+
+    def test_an_idle_worktree_keeps_tracked_files_in_an_npm_directory(self):
+        worker = self._created("tracked-root-deps")
+        modules = worker / "node_modules"
+        modules.mkdir()
+        for manifest in (worker / "package.json", worker / "package-lock.json", modules / ".package-lock.json"):
+            manifest.write_text("{}", encoding="utf-8")
+        tracked = modules / "manual.txt"
+        tracked.touch()
+        _git(worker, "add", tracked.relative_to(worker).as_posix())
+        _git(worker, "commit", "-m", "keep local file")
+        self._age(worker)
+        report = prune(self.repo, apply=True)
+        self.assertEqual(report["slimmed"], [])
+        self.assertTrue(tracked.is_file())
 
     def test_create_prunes_at_most_once_a_day(self):
         abandoned = self._created("first")
@@ -960,6 +1284,19 @@ class IdleWorktreeTests(_WorktreeCase):
         self.assertEqual(second["pruned"]["reclaimed"], 1)
         self.assertFalse(abandoned.exists())
         self.assertIsNone(create(self.repo, "Codex", "third", self.root / "worktrees")["pruned"])
+
+    def test_failed_daily_prune_does_not_consume_the_next_attempt(self):
+        abandoned = self._created("retry")
+        self._age(abandoned)
+        stamp = self.repo / ".git" / agent_worktree.PRUNE_STAMP
+        stamp.unlink()
+        with mock.patch.object(agent_worktree, "_prune", side_effect=RuntimeError("interrupted")):
+            second = create(self.repo, "Codex", "before-retry", self.root / "worktrees")
+        self.assertFalse(second["pruned"]["ok"])
+        self.assertFalse(stamp.exists())
+        third = create(self.repo, "Codex", "after-retry", self.root / "worktrees")
+        self.assertEqual(third["pruned"]["reclaimed"], 1)
+        self.assertTrue(stamp.is_file())
 
 
 class UnregisteredLeftoverTests(_WorktreeCase):
@@ -1036,7 +1373,7 @@ class LeftoverProcessTests(_WorktreeCase):
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             rows = processes_under([cwd])
-            if any(row["pid"] == child.pid for row in rows):
+            if any(row["pid"] in process_tree_ids(child) for row in rows):
                 break
             time.sleep(0.1)
         return child
@@ -1049,9 +1386,10 @@ class LeftoverProcessTests(_WorktreeCase):
         child = self.sleeper(self.repo.parent / agent_worktree.WORKTREE_ROOT / "busy")
         try:
             report = agent_worktree.processes(self.repo)
+            pids = process_tree_ids(child)
         finally:
             self.stop(child)
-        row = next(row for row in report["processes"] if row["pid"] == child.pid)
+        row = next(row for row in report["processes"] if row["pid"] in pids)
         self.assertFalse(row["orphan"], "父进程（测试本身）还在")
         self.assertFalse(row["caller"])
         self.assertGreaterEqual(row["age_minutes"], 0)
@@ -1062,10 +1400,11 @@ class LeftoverProcessTests(_WorktreeCase):
         child = self.sleeper(self.root / "elsewhere")
         try:
             rows = processes_under([self.root / "elsewhere", Path(os.getcwd())])
+            pids = process_tree_ids(child)
         finally:
             self.stop(child)
-        self.assertIn(child.pid, [row["pid"] for row in rows])
-        self.assertNotIn(child.pid, [row["pid"] for row in processes_under([self.repo])])
+        self.assertTrue(any(row["pid"] in pids for row in rows))
+        self.assertFalse(any(row["pid"] in pids for row in processes_under([self.repo])))
         mine = [row for row in rows if row["pid"] == os.getpid()]
         self.assertEqual([row["caller"] for row in mine], [True], "调用者自己这条链要标出来")
 
@@ -1076,10 +1415,11 @@ class LeftoverProcessTests(_WorktreeCase):
             with mock.patch.object(agent_worktree, "_delete_tree",
                                    return_value="PermissionError: 目录被别的进程占着"):
                 report = prune(self.repo, apply=True)
+            pids = process_tree_ids(child)
         finally:
             self.stop(child)
         self.assertEqual([row["path"] for row in report["residue"]], [str(held)])
-        self.assertIn(child.pid, [row["pid"] for row in report["residue"][0]["holders"]])
+        self.assertTrue(any(row["pid"] in pids for row in report["residue"][0]["holders"]))
 
     def test_without_psutil_the_scan_says_it_was_not_obtained(self):
         with mock.patch.dict(sys.modules, {"psutil": None}):
@@ -1145,7 +1485,7 @@ class IntegrationVersionTests(_WorktreeCase):
                                       subject="fix(web): 修一处使用者看得见的")
         report = integrate(self.repo, branch)
         self.assertEqual(report["release"]["entries"], 1)
-        self.assertEqual(report["release"]["groups"], {"修复": 1})
+        self.assertEqual(report["release"]["groups"], {"Fixed": 1})
         self.assertIn("due", report["release"])
 
     def test_development_only_work_never_asks_for_a_release(self):
@@ -1190,7 +1530,13 @@ class CoAuthorTests(unittest.TestCase):
         self.assertEqual(
             self.signed("Co-Authored-By: Codex (GPT-5.5) <noreply@openai.com>"), [])
         self.assertEqual(
-            self.signed("Co-Authored-By: opencode (GLM 5.3 Flash) <noreply@opencode.ai>"), [])
+            self.signed("Co-Authored-By: opencode (GLM 5.3 Flash) "
+                        "<219766164+opencode-agent[bot]@users.noreply.github.com>"), [])
+
+    def test_a_new_opencode_signature_uses_the_github_bot_address(self):
+        problems = self.signed("Co-Authored-By: opencode (GLM 5.3 Flash) <noreply@opencode.ai>")
+        self.assertEqual(len(problems), 1)
+        self.assertIn("219766164+opencode-agent[bot]@users.noreply.github.com", problems[0])
 
     def test_an_address_that_does_not_belong_to_the_tool_is_rejected(self):
         self.assertTrue(self.signed("Co-Authored-By: Codex (GPT-5.5) <noreply@anthropic.com>"))
@@ -1228,6 +1574,10 @@ class CoAuthorTests(unittest.TestCase):
         """工具名单约束的是本机智能体，贡献者用什么工具是他自己的事。"""
         self.assertEqual(self.contributed("Co-Authored-By: Qoder (Qwen 3) <noreply@qoder.com>"), [])
 
+    def test_a_contributor_may_keep_the_previous_opencode_signature(self):
+        self.assertEqual(
+            self.contributed("Co-Authored-By: opencode (GLM 5.3 Flash) <noreply@opencode.ai>"), [])
+
     def test_a_contributor_signature_still_has_to_be_well_formed(self):
         self.assertTrue(self.contributed("Co-Authored-By: Codex (GPT-6) <noreply@anthropic.com>"))
         self.assertTrue(co_author.problems("测试", ["Codex <someone@example.invalid>"], own=False))
@@ -1256,7 +1606,8 @@ class CoAuthorTests(unittest.TestCase):
     def test_registered_agent_and_vendor_addresses_require_model_metadata(self):
         agent = "Codex (GPT-6) <noreply@openai.com>"
         for signature in ("Codex <someone@example.invalid>",
-                          "Contributor <noreply@openai.com>"):
+                          "Contributor <noreply@openai.com>",
+                          "Contributor <noreply@opencode.ai>"):
             with self.subTest(signature=signature):
                 self.assertTrue(co_author.problems("测试", [agent, signature]))
 
@@ -1302,6 +1653,63 @@ class CoAuthorTests(unittest.TestCase):
             with self.assertRaisesRegex(agent_worktree.WorkspaceError, "Co-Authored-By"):
                 agent_worktree.require_verified(self.repo, "master", {"tests/example.py"})
             key.assert_not_called()
+
+
+from scripts import check_pr_identity
+
+
+class PullRequestIdentityTests(unittest.TestCase):
+    """fork PR 的提交不得记在维护者名下；维护者已在目标分支上的提交不算。"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.repo = Path(self.temp.name).resolve()
+        git(self.repo, "init", "-b", "master")
+        git(self.repo, "config", "user.name", "Contributor")
+        git(self.repo, "config", "user.email", "contributor@example.invalid")
+        git(self.repo, "-c", f"user.email={MAINTAINER}", "commit", "--allow-empty", "-m", "base")
+        git(self.repo, "checkout", "-b", "worker")
+
+    def test_the_contributor_s_own_commits_pass(self):
+        git(self.repo, "commit", "--allow-empty", "-m", "fix(web): 贡献者自己的提交")
+        self.assertEqual(check_pr_identity.problems(self.repo, "master"), [])
+
+    def test_the_maintainer_as_author_is_refused(self):
+        git(self.repo, "commit", "--allow-empty", "-m", "作者冒用",
+            "--author", f"Maintainer <{MAINTAINER.upper()}>")
+        found = check_pr_identity.problems(self.repo, "master")
+        self.assertEqual(len(found), 1)
+        self.assertTrue(found[0].endswith("作者冒用"), found)
+
+    def test_the_maintainer_rebasing_a_contributor_s_commit_is_not_impersonation(self):
+        git(self.repo, "-c", f"user.email={MAINTAINER}", "commit", "--allow-empty", "-m", "维护者 rebase 过",
+            "--author", "Contributor <contributor@example.invalid>")
+        self.assertEqual(check_pr_identity.problems(self.repo, "master"), [])
+
+    def test_maintainer_commits_merged_from_the_target_branch_are_not_the_contributor_s(self):
+        git(self.repo, "checkout", "master")
+        git(self.repo, "-c", f"user.email={MAINTAINER}", "commit", "--allow-empty", "-m", "上游的提交")
+        git(self.repo, "checkout", "worker")
+        git(self.repo, "commit", "--allow-empty", "-m", "贡献者自己的提交")
+        git(self.repo, "-c", f"user.email={MAINTAINER}", "merge", "--no-ff", "-m", "Merge master", "master")
+        self.assertEqual(check_pr_identity.problems(self.repo, "master"), [])
+
+    def test_the_ci_entry_runs_as_a_bare_script_and_explains_the_fix_in_the_local_language(self):
+        script = Path(__file__).resolve().parents[1] / "scripts" / "check_pr_identity.py"
+
+        def run(language="en"):
+            return subprocess.run([sys.executable, str(script), "--base", "master"], cwd=self.repo,
+                                  capture_output=True, text=True, encoding="utf-8",
+                                  env={**os.environ, "PYTHONIOENCODING": "utf-8", "PEACH_LANGUAGE": language})
+
+        self.assertEqual(run().returncode, 0)
+        git(self.repo, "-c", f"user.email={MAINTAINER}", "commit", "--allow-empty", "-m", "冒用")
+        for language, said in (("en", "authored as the maintainer"), ("zh-CN", "作者是维护者")):
+            result = run(language)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            for expected in (said, "--reset-author", "冒用"):
+                self.assertIn(expected, result.stderr)
 
 
 from scripts import commit_subject

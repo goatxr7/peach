@@ -16,6 +16,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 from .avatar_face import FaceProbe, drop_sidecar, write_sidecar
 from .fsutil import atomic_write_bytes
+from . import interface_text
 from .images import CROP_JPEG_QUALITY
 from .user_messages import UserFacingError
 
@@ -230,15 +231,21 @@ class AvatarCandidateCache:
             f"performer-{provenance.entity_id}-{provenance.sha256}.json"
         )
         with self._lock:
-            # entity + content hash makes this evidence immutable. Cache reuse must not
-            # rewrite cached_at and make identical upstream evidence look like a new fact.
-            if not path.is_file():
-                atomic_write_bytes(
-                    path,
-                    (json.dumps(asdict(provenance), ensure_ascii=False, indent=2) + "\n").encode(
-                        "utf-8"
-                    ),
-                )
+            try:
+                # entity + content hash makes this evidence immutable. Cache reuse must not
+                # rewrite cached_at and make identical upstream evidence look like a new fact.
+                if not path.is_file():
+                    atomic_write_bytes(
+                        path,
+                        (json.dumps(asdict(provenance), ensure_ascii=False, indent=2) + "\n").encode(
+                            "utf-8"
+                        ),
+                    )
+            except FileNotFoundError:
+                # Cache cleanup can remove the evidence directory between creating it and
+                # the atomic write. The selected avatar is already valid, so a vanished
+                # cache must not turn a successful install into a failure.
+                pass
         return path
 
 
@@ -273,12 +280,12 @@ def mark_duplicate_candidates(rows: list[dict], installed: dict[str, int]) -> No
         digest = str(row.get("sha256") or "")
         if not digest:
             row["verdict"] = "rejected"
-            row["note"] = "缺少内容哈希，不能进入复核候选"
+            row["note"] = interface_text.text("server:labels.avatarProvider.missingHash")
             continue
         owner = owners.get(digest)
         if owner is not None and owner != int(row["entity_id"]):
             row["verdict"] = "duplicate"
             row["duplicate_of_entity_id"] = owner
-            row["note"] = f"与 performer-{owner} 的头像内容完全相同"
+            row["note"] = interface_text.text("server:labels.avatarProvider.duplicateOf", {"entity": f"performer-{owner}"})
             continue
         owners[digest] = int(row["entity_id"])

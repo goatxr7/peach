@@ -3,7 +3,8 @@
  * 候选图走 `/avatar-choice?ref=`：页面只递服务端自己列出来的 ref，地址由服务端按索引拼。
  * 手填地址先交给 `/api/avatar-frame`，过了服务端的公网判据、取回来留在缓存里，才变成
  * 一个 `url:` ref；本机文件使用服务端转换后的候选预览，确认时按原字节发出去。 */
-import { ApiError, apiGet, apiSend } from '../../api';
+import { apiGet, apiSend, apiSendBytes, type UploadObserver } from '../../api';
+import { withBackoff } from '../../polling';
 import {
   centeredBox, frameWithin, isUsableSize, type CropBox, type CropSize,
 } from '../../crop-geometry';
@@ -78,6 +79,8 @@ export const baseVersion = (choice: AvatarChoice, ref: string): string =>
 
 export const fetchAvatarChoices = (kind: string, id: number, signal?: AbortSignal) =>
   apiGet<AvatarChoices>(AVATAR_CHOICES_URL + query(kind, id), signal);
+/** 候选索引在后台重建时每秒读一次，建完就停；读失败按连续失败次数退避。 */
+export const choicesInterval = withBackoff<AvatarChoices>((data) => (data?.index_refreshing ? 1000 : false));
 
 /** 按番号取一张封面来框。番号不必在馆藏里：本机没有时服务端去官方渠道取。 */
 export const fetchCodeCover = (code: string) =>
@@ -95,17 +98,8 @@ export const frameAddress = (kind: string, id: number, url: string) =>
   apiSend<AvatarChoice>(AVATAR_FRAME_URL, { kind, id, url });
 
 /** 本机文件：按原字节提交，服务端转换为静态预览并交回候选引用。 */
-export const frameFile = (kind: string, id: number, file: File) =>
-  sendBytes<AvatarChoice>(`${AVATAR_FRAME_URL}${query(kind, id)}&name=${encodeURIComponent(file.name)}`, file);
-
-/* 本机文件按原样发字节，不走 multipart：解析 multipart 要多一个依赖，而这里只有
-   一个文件、没有别的字段，文件名和框走查询串。请求体不是 JSON，所以不经 `apiSend`。 */
-async function sendBytes<T>(url: string, file: File): Promise<T> {
-  const response = await fetch(url, { method: 'POST', credentials: 'same-origin', body: file });
-  const payload = await response.json().catch(() => null) as (T & { error?: string }) | null;
-  if (response.ok) return payload as T;
-  throw new ApiError(payload?.error || t('catalog:avatarPicker.requestFailed', { status: response.status }), response.status, payload);
-}
+export const frameFile = (kind: string, id: number, file: File, observe?: UploadObserver) =>
+  apiSendBytes<AvatarChoice>(`${AVATAR_FRAME_URL}${query(kind, id)}&name=${encodeURIComponent(file.name)}`, file, undefined, observe);
 
 /** 一张候选按 `aspect` 取景的那一块：有取景区就在它里面取，没有就整张图居中。
  *  `size` 不是这一格自己那张图时（换了底图）一律居中：取景区只对它自己的像素作数。 */
@@ -128,7 +122,7 @@ export type AvatarSubmission =
   | { file: File; crop?: AvatarCrop };
 
 export async function sendAvatarPick(
-  kind: string, id: number, submission: AvatarSubmission,
+  kind: string, id: number, submission: AvatarSubmission, observe?: UploadObserver,
 ): Promise<void> {
   if (!('file' in submission)) {
     await apiSend(AVATAR_PICK_URL, { kind, id, ...submission });
@@ -136,7 +130,7 @@ export async function sendAvatarPick(
   }
   const { file, crop } = submission;
   const box = crop ? `&crop=${[crop.x0, crop.y0, crop.x1, crop.y1].join(',')}` : '';
-  await sendBytes(`${AVATAR_PICK_URL}${query(kind, id)}&name=${encodeURIComponent(file.name)}${box}`, file);
+  await apiSendBytes(`${AVATAR_PICK_URL}${query(kind, id)}&name=${encodeURIComponent(file.name)}${box}`, file, undefined, observe);
 }
 
 /** 说明里点名的别名个数。再多就是一大段字，把候选网格挤得只剩一排。 */
@@ -184,7 +178,7 @@ export const choiceDetailText = (choice: AvatarChoice): string =>
 export const cropNote = (choice: AvatarChoice): string =>
   sharedCast(choice)
     ? t('catalog:avatarPicker.cropNoteShared', { label: choiceLabel(choice), count: choice.cast })
-    : t('catalog:avatarPicker.cropNote', { label: choiceLabel(choice), detail: choice.source === 'social' && choice.detail ? ` · ${choice.detail}` : '' });
+    : t('catalog:avatarPicker.cropNote', { label: choiceLabel(choice), detail: choice.source === 'social' && choice.detail ? ` · ${choiceDetailText(choice)}` : '' });
 
 const SOURCE_LABELS: Record<string, string> = {
   gfriends: t('catalog:avatarPicker.sourceGallery'), history: t('catalog:avatarPicker.sourceHistory'), asset: t('catalog:avatarPicker.sourceVideoStill'), code: t('catalog:avatarPicker.sourceCodeCover'),

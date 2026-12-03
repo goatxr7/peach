@@ -1,4 +1,7 @@
-"""在可终止的子进程中读取配套图片，主任务只消费本机临时产物。"""
+"""在可终止的子进程中读取配套图片，主任务只消费本机临时产物。
+
+不改用线程加超时：线程超时只是不再等，卡在网盘上的同步读取仍占着那条线程；子进程超时后能终止回收。
+"""
 from __future__ import annotations
 
 import argparse
@@ -65,7 +68,7 @@ def _decode(source, *, report=None):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='读取单张配套图片')
+    parser = argparse.ArgumentParser(description='Read one companion image')
     parser.add_argument('source', type=Path)
     parser.add_argument('output', type=Path)
     args = parser.parse_args(argv)

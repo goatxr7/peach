@@ -16,9 +16,22 @@ import { keepPreviousData, type InfiniteData, type QueryKey } from '@tanstack/re
 import { seededRank } from '@peach/legacy/core';
 
 import { apiGet } from '../../api';
-import { FOLLOW_CREDENTIALS_URL, type CheckResult } from '../follow-manage/follow-manage';
+import { FOLLOW_CREDENTIALS_URL, type AuthorSource, type CheckResult } from '../follow-manage/follow-manage';
 import { queryClient } from '../query';
+import type { FollowJobView } from '../../jobs';
 import { t } from '../../i18n';
+
+const pendingItemWrites = new Set<number>();
+
+export function beginFollowItemWrite(id: number): boolean {
+  if (pendingItemWrites.has(id)) return false;
+  pendingItemWrites.add(id);
+  return true;
+}
+
+export function finishFollowItemWrite(id: number): void {
+  pendingItemWrites.delete(id);
+}
 
 /* ── 地址栏那一组 ── */
 
@@ -49,6 +62,8 @@ export interface FollowView {
   /** 时长两端（秒），同首页的 `dur_min`／`dur_max`；0 是这一端不限。 */
   durMin: number;
   durMax: number;
+  /** 页头查找框的词，服务端按标题、来源名、标签筛；缺省是不筛。 */
+  q?: string;
   sort: FollowSort;
   dir: 'asc' | 'desc';
   /** 服务端随机排序的种子，只在 `sort` 为 `rand` 时进请求。 */
@@ -73,6 +88,7 @@ export function followPageUrl(view: FollowView, offset: number): string {
     + (view.work ? `&work=${csv([view.work])}` : '')
     + (view.durMin ? `&dur_min=${view.durMin}` : '')
     + (view.durMax ? `&dur_max=${view.durMax}` : '')
+    + (view.q ? `&q=${encodeURIComponent(view.q)}` : '')
     + (view.sort !== 'new' ? `&sort=${view.sort}` : '')
     + (view.sort === FOLLOW_RANDOM_SORT ? `&seed=${view.seed}` : '')
     + (view.dir !== 'desc' ? `&dir=${view.dir}` : '');
@@ -134,7 +150,7 @@ export interface FollowGroup {
 }
 
 /** 一个关注来源。 */
-export interface FollowSource {
+export interface FollowSource extends AuthorSource {
   id: number;
   provider: string;
   provider_label?: string;
@@ -428,7 +444,7 @@ export function sortAriaLabel(key: string, label: string, current: string, dir: 
 /* ── 壳递进来的那几样 ── */
 
 /** 署名：名字、圆框里那段头像 HTML、「署名含」那一行。 */
-export interface FollowIdentity { author: string; avatar: string; credited: string; entityName: string }
+export interface FollowIdentity { author: string; avatar: string; credited: string; entityName: string; authorKey?: string }
 
 /** 这一页上下文：卡片与两排的身份、头像读的都是这一版的来源、别名与凭据，不读壳的全局。 */
 export interface FollowContext {
@@ -450,7 +466,7 @@ export interface FollowFeedHelpers {
   wireScroller(row: Element | null): void;
   /** 进页整块骨架（`followSkeletonHtml`）之外，换筛选时列表区那一块骨架。 */
   listSkeletonHtml(media: FollowMedia): string;
-  /** 检查更新与往回抓那一趟后台任务的进度条（`peach-ui` 的 `followJobProgress`），作业 id 记在
+  /** 检查更新与往回抓那一趟后台任务的进度（`jobs.ts` 的 `followJobProgress`），作业 id 记在
    *  `sessionStorage` 的 `peach-follow-job`，刷新或换页回来还接得上。 */
   jobProgress(options: FollowJobProgressOptions): void;
 }
@@ -458,8 +474,9 @@ export interface FollowFeedHelpers {
 export interface FollowJobState { status?: string; job_id?: string; error?: string; results?: CheckResult[]; [field: string]: unknown }
 
 export interface FollowJobProgressOptions {
-  host: HTMLElement;
   active(): boolean;
+  /** 那一格要画的东西（`TaskProgress` 或 `Note`）；`null` 收起。 */
+  show(view: FollowJobView | null): void;
   read(signal: AbortSignal): Promise<FollowJobState>;
   busy(running: boolean): void;
   complete(state: FollowJobState): void;
@@ -476,6 +493,7 @@ export interface FollowFeedActions {
   openAuthor(name: string): void;
   /** 多选里的一张：`range` 是 Shift 连选。 */
   toggleSelection(id: number, range: boolean): void;
+  selectRectangle?(ids: number[], add: boolean): void;
   /** 照片墙「仅显示图片」与图片布局两样偏好，壳存起来再推回。 */
   setImagesOnly(on: boolean): void;
   setPhotoLayout(layout: FollowPhotoLayout): void;

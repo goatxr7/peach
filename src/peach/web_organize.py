@@ -10,13 +10,15 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
-from . import junk, ledger_backups, organize
+from . import interface_text, junk, ledger_backups, organize
 from .media_sources import SCANNABLE_LOCATIONS
 from .organize_templates import PLACEHOLDERS, TemplateError, example_path, validate_template
 from .platform import location_roots
 from .scripting import verify_after_write
+from .system_language import interface_language
 from .web_settings import organize_templates
 from .task_stages import stage as stage_fields
 from .user_messages import UserInterruptedError, UserValueError
@@ -41,12 +43,18 @@ def _templates(contract, body) -> tuple[str, str, str]:
             validate_template(dir_template, directory=True))
 
 
-def q_organize(contract, _args=None) -> dict:
-    """整理这一块的当前状态：任务快照、可选来源、占位符说明与上一批。"""
+def _language(args) -> str:
+    """示例路径用哪种语言的示例字段：界面传来的 `language`，认不出时用 zh-CN。"""
+    return interface_language((args or {}).get("language")) or interface_text.SOURCE_LANGUAGE
+
+
+def q_organize(contract, args=None) -> dict:
+    """整理这一块的当前状态：任务快照、可选来源、占位符说明与上一批。预设的示例路径按 `language` 取示例字段。"""
+    language = _language(args)
     # 任务快照摊在顶层：进度组件（`followJobProgress`）认的就是这个形状，
     # 多包一层 `job` 就要在前端再写一遍拆包。
     state = contract.organize_job.snapshot() or {"status": "idle"}
-    latest = organize.latest_batch(contract.candidate_root)
+    latest = organize.batch_for_rollback(contract.candidate_root)
     declared = location_roots()
     return {
         **{key: value for key, value in state.items() if key not in ('plan', 'batch_stamp')},
@@ -54,16 +62,17 @@ def q_organize(contract, _args=None) -> dict:
         "locations": [{"location": location, "roots": list(declared.get(location, ()))}
                       for location in ORGANIZE_LOCATIONS if declared.get(location)],
         "templates": organize_templates(contract),
-        "presets": [dict(preset) for preset in organize.PRESETS],
+        "presets": [{**preset, "example": example_path(preset["file"], preset["dir"], language)["example"]}
+                    for preset in organize.PRESETS],
         "placeholders": [{"key": key, "label": label} for key, label in PLACEHOLDERS.items()],
         "last_batch": latest.name if latest else "",
     }
 
 
 def q_organize_example(_contract, args=None) -> dict:
-    """以示例字段预览模板，保持账本与文件系统只读。"""
+    """以示例字段预览模板，保持账本与文件系统只读；示例里的标题、厂牌等按 `language` 取。"""
     args = args or {}
-    return example_path(str(args.get("file_template") or ""), str(args.get("dir_template") or ""))
+    return example_path(str(args.get("file_template") or ""), str(args.get("dir_template") or ""), _language(args))
 
 
 def w_organize_preview(contract, body) -> dict:
@@ -78,7 +87,7 @@ def w_organize_preview(contract, body) -> dict:
     organize.write_plan(path, plan["rows"])
     changes = [row for row in plan["rows"] if row["action"] != "skip"]
     return {"ok": True, "location": location, "path": path_scope, "counts": plan["counts"],
-            "reasons": plan["reasons"], "rows": changes[:200],
+            "reasons": plan["reasons"], "reason_codes": plan["reason_codes"], "rows": changes[:200],
             "truncated": len(changes) > 200, "plan_csv": str(path)}
 
 
@@ -104,7 +113,7 @@ def _run_write(contract, job_id: str, work) -> dict:
             introduced = {tuple(row) for row in connection.execute('PRAGMA foreign_key_check')} - baseline
         finally:
             connection.close()
-    contract.cache_bust()
+            contract.cache_bust()
     if integrity != "ok" or introduced:
         raise RuntimeError(
             f"ledger integrity check failed after writing: integrity={integrity} "
@@ -116,37 +125,54 @@ def w_organize_apply(contract, body) -> dict:
     """按确认过的范围与可选模板执行整理，计划由服务端核对。"""
     if body.get("confirm") is not True:
         raise UserValueError("api.organize.confirmRequired")
+    from .job_recovery import current_job_id
     location, file_template, dir_template = _templates(contract, body)
     path_scope = organize.scope_path(location, body.get('path', ''))
-    if organize.unverified_location(location):
-        raise UserValueError("api.organize.unverifiedMount", {"location": location})
     job = contract.organize_job
+    if location == 'pikpak' and not current_job_id.get() and (job.snapshot() or {}).get('status') != 'running':
+        organize.check_pending_cloud_batch(contract.candidate_root, '')
+    initial = {**stage_fields('organize.checkingPlan'), 'location': location, 'path': path_scope}
+    request = {'confirm': True, 'location': location, 'file_template': file_template,
+               'dir_template': dir_template, 'path': path_scope, 'action': 'apply'}
 
     def work(job_id: str) -> None:
-        batch_stamp = (job.snapshot() or {}).get('batch_stamp') or f"{time.strftime('%Y%m%d-%H%M%S')}-{job_id}"
+        snapshot = job.snapshot() or {}
+        batch_stamp = snapshot.get('batch_stamp') or f"{time.strftime('%Y%m%d-%H%M%S')}-{job_id}"
         roots = [(location, path_scope)] if path_scope else [(location, root) for root in location_roots()[location]]
-        checked = junk.isolate(contract.database, roots=roots)
-        job.update(job_id, junk_isolated=checked['isolated'], junk_review=checked['review'])
-        plan = (job.snapshot() or {}).get('plan')
-        if plan is None:
-            with contract.read_connection() as connection:
-                plan = organize.build_plan(connection, location=location,
-                                           file_template=file_template,
+        saved_plan = snapshot.get('plan')
+
+        def run(connection):
+            def build():
+                return organize.build_plan(connection, location=location, file_template=file_template,
                                            dir_template=dir_template, path=path_scope)
-            if not job.checkpoint(job_id, plan=plan, batch_stamp=batch_stamp):
-                raise UserInterruptedError("errors.webOrganize.stopped")
-        job.update(job_id, total=plan["counts"]["change"], **stage_fields('organize.running'))
-        result = _run_write(contract, job_id, lambda connection: organize.apply_plan(
-            connection, plan["rows"], generated_root=contract.candidate_root,
-            stamp=batch_stamp,
-            progress=lambda **fields: job.checkpoint(job_id, **fields)))
-        job.update(job_id, **result, counts=plan["counts"], status="complete",
+            plan = saved_plan
+            sessions = nullcontext({})
+            if location == 'pikpak':
+                from .organize_cloud_batch import file_writers
+                organize.check_pending_cloud_batch(contract.candidate_root, batch_stamp)
+                plan = plan or build()
+                moves = ((row['current_path'], row['target_path'], location) for row in plan['rows']
+                         if row['action'] in ('move', 'rename'))
+                sessions = file_writers(moves, location_roots())
+            with sessions as writers:
+                if saved_plan is None:
+                    checked = junk.isolate(contract.database, roots=roots)
+                    job.update(job_id, junk_isolated=checked['isolated'], junk_review=checked['review'])
+                    if plan is None or checked['isolated']:
+                        plan = build()
+                    if not job.checkpoint(job_id, plan=plan, batch_stamp=batch_stamp):
+                        raise UserInterruptedError("errors.webOrganize.stopped")
+                job.update(job_id, total=plan['counts']['change'], **stage_fields('organize.running'))
+                result = organize.apply_plan(connection, plan['rows'], generated_root=contract.candidate_root,
+                                             stamp=batch_stamp, cloud_writers=writers,
+                                             progress=lambda **fields: job.checkpoint(job_id, **fields))
+                return {**result, 'counts': plan['counts']}
+
+        result = _run_write(contract, job_id, run)
+        job.update(job_id, **result, status="complete",
                    completed_at=time.time())
 
-    started = job.start(work, restart=True,
-                     initial={**stage_fields('organize.checkingPlan'), "location": location, 'path': path_scope},
-                     recovery={'confirm': True, 'location': location, 'file_template': file_template,
-                               'dir_template': dir_template, 'path': path_scope, 'action': 'apply'})
+    started = job.start(work, restart=True, initial=initial, recovery=request)
     return {key: value for key, value in started.items() if key not in ('plan', 'batch_stamp')}
 
 
@@ -158,7 +184,7 @@ def w_organize_rollback(contract, body) -> dict:
     saved = read(contract.db_path, 'organize') if current_job_id.get() else {}
     batch = (saved.get('checkpoint') or {}).get('rollback_batch')
     latest = (organize.batch_log_dir(contract.candidate_root) / batch if batch
-              else organize.latest_batch(contract.candidate_root))
+              else organize.batch_for_rollback(contract.candidate_root))
     if latest is None:
         raise UserValueError("api.organize.noBatchToRollBack")
     job = contract.organize_job
@@ -170,7 +196,7 @@ def w_organize_rollback(contract, body) -> dict:
             job.update(job_id, status='complete', restored=0, failed=0)
             return
         result = _run_write(contract, job_id, lambda connection: organize.rollback_batch(
-            connection, latest, progress=lambda **fields: job.checkpoint(job_id, **fields)))
+            connection, latest, verify_cloud=True, progress=lambda **fields: job.checkpoint(job_id, **fields)))
         job.update(job_id, **result, status="complete", completed_at=time.time())
 
     return job.start(work, restart=True,

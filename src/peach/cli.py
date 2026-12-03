@@ -7,8 +7,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import auth, distribution, onboarding, scan, settings_file
-from .api import create_app
+from . import auth, distribution, listening, onboarding, scan, settings_file
 from .config import (
     CONFIGURED,
     DATABASE_PATH,
@@ -28,7 +27,7 @@ from .config import (
     PeachSettings,
 )
 from .migrations import plan, upgrade
-from .platform import location_mounts
+from .platform import location_mount_values
 from .scripting import open_readonly
 from .sync import LedgerSync, device_id
 from .sync import plan as sync_plan
@@ -40,12 +39,9 @@ from .interface_text import cli as _t
 
 DEFAULT_DB = DATABASE_PATH
 
-#: 只监听这些地址时，服务在局域网上不可达。
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
-
-
 def _is_loopback(host: str) -> bool:
-    return (host or "").strip().lower() in _LOOPBACK_HOSTS
+    """只监听回环地址时，服务在局域网上不可达。"""
+    return listening.is_loopback(host)
 
 
 def _require_readable_settings() -> None:
@@ -56,58 +52,62 @@ def _require_readable_settings() -> None:
     比直接失败难查得多。
     """
     if SETTINGS_ERROR is not None:
-        raise SystemExit(_t("settingsUnreadable", error=SETTINGS_ERROR))
-
-
-def _run_uvicorn(app, **options) -> None:
-    """与单进程的 `uvicorn.run` 相同，只是先在 uvicorn 的事件循环上装好 Peach 的 asyncio 处理器。
-
-    处理器拿着 Server：Windows 上客户端在 accept 完成前断开时，标准库会关掉监听套接字，
-    `error_reporting.asyncio_handler` 靠它按原地址重新监听。
-    """
-    import asyncio
-    import functools
-
-    import uvicorn
-
-    from .error_reporting import asyncio_handler
-    config = uvicorn.Config(app, workers=1, **options)
-    server = uvicorn.Server(config)
-
-    async def serve():
-        asyncio.get_running_loop().set_exception_handler(
-            functools.partial(asyncio_handler, uvicorn_server=server))
-        await server.serve()
-
-    try:
-        asyncio.run(serve(), loop_factory=config.get_loop_factory())
-    except KeyboardInterrupt:
-        pass
-    if not server.started:
-        raise SystemExit(uvicorn.config.STARTUP_FAILURE)
+        raise SystemExit(_t("settingsUnreadable", error=_local(SETTINGS_ERROR)))
 
 
 def _serve(args: argparse.Namespace) -> int:
-    _require_readable_settings()
+    from . import startup_diagnostics
+
+    import time
+
+    state = settings_file.active().directory("state")
+    inherited = os.environ.get(startup_diagnostics.TICKET_ENV, "")
+    if args.redirect_origin and inherited:
+        started = time.monotonic_ns()
+        try:
+            return _serve_web(args)
+        except (OSError, RuntimeError, SystemExit):
+            startup_diagnostics.redirect_failed(state, inherited, (time.monotonic_ns() - started) // 1_000_000)
+            raise
+    with startup_diagnostics.recording(state, "web", inherited=inherited):
+        return _serve_web(args)
+
+
+def _validate_tls_args(certfile: Path | None, keyfile: Path | None) -> None:
+    if bool(certfile) != bool(keyfile):
+        raise SystemExit("--ssl-certfile and --ssl-keyfile must be provided together")
+    for path in (certfile, keyfile):
+        if path is not None and not path.is_file():
+            raise SystemExit(f"TLS file not found: {path}")
+
+
+def _serve_web(args: argparse.Namespace) -> int:
+    from . import startup_diagnostics
+
+    with startup_diagnostics.stage("configuration"):
+        _require_readable_settings()
     if args.redirect_origin:
         from .redirect import create_redirect_app
         if args.ssl_certfile or args.ssl_keyfile:
             raise SystemExit("redirect listener must use HTTP")
-        _run_uvicorn(create_redirect_app(args.redirect_origin), host=args.host, port=args.port)
+        with startup_diagnostics.stage("http_redirect"):
+            redirect_socket, _ = listening.bind(args.host, args.port, ipv4_only=args.ipv4_only)
+        listening.serve(create_redirect_app(args.redirect_origin), redirect_socket)
         return 0
     if distribution.docker():
-        # Docker 没有托盘，日志的半年保留、按月切段与空进程日志清理在这里做；子进程还没起。
+        # Docker 没有托盘，日志的保留、按月切段与空进程日志清理在这里做；子进程还没起。
         import logging
-        from . import log_retention
+        from . import log_retention, retention_settings
         try:
-            log_retention.sweep(settings_file.active().directory("logs"))
+            config = settings_file.active()
+            log_retention.sweep(config.directory("logs"),
+                                retention=retention_settings.log_retention(config.directory("state")))
         except Exception:
             logging.getLogger(__name__).warning("Log maintenance failed", exc_info=True)
-    if bool(args.ssl_certfile) != bool(args.ssl_keyfile):
-        raise SystemExit("--ssl-certfile and --ssl-keyfile must be provided together")
-    for path in (args.ssl_certfile, args.ssl_keyfile):
-        if path is not None and not path.is_file():
-            raise SystemExit(f"TLS file not found: {path}")
+    with startup_diagnostics.stage("tls"):
+        _validate_tls_args(args.ssl_certfile, args.ssl_keyfile)
+    from .api import create_app
+
     tls_enabled = args.ssl_certfile is not None
     # 绑在回环上就不能发布 mDNS：广播出去的是本机的局域网地址，而那个地址上没有
     # 任何东西在监听，`peach.local` 于是变成一个必然连不上的名字。更糟的是开发机
@@ -119,11 +119,16 @@ def _serve(args: argparse.Namespace) -> int:
     # 也不要口令。口令刻意置空而不是读文件——表单一提交就会生成一份口令，那之后要是
     # 有人重启这条引导服务，读到新口令的它会把还没看到口令的用户关在门外。
     # 安全边界由绑定地址给：这条服务只监听回环（`build_setup_service_specs`）。
+    # 先绑端口再装配应用：mDNS 只在服务真能收 IPv6 连接时才发布 AAAA 记录。
+    with startup_diagnostics.stage("bind_listener"):
+        sock, ipv6 = listening.bind(args.host, args.port, ipv4_only=args.ipv4_only)
     tunnel_lan_address = None
-    if not distribution.standalone() and not _is_loopback(args.host) and (publish_mdns or TUNNEL_ENABLED):
+    http_origin = distribution.standalone() or (distribution.docker() and not tls_enabled)
+    if not http_origin and not _is_loopback(args.host) and (publish_mdns or TUNNEL_ENABLED):
         from .mdns import lan_ipv4
         tunnel_lan_address = args.mdns_address or lan_ipv4()
-    token = "" if args.setup else _serve_token(args)
+    with startup_diagnostics.stage("access"):
+        token = "" if args.setup else _serve_token(args)
     secrets_dir = settings_file.active().directory("secrets")
     settings = PeachSettings(
         db_path=args.db,
@@ -138,6 +143,7 @@ def _serve(args: argparse.Namespace) -> int:
         mdns_name=args.mdns_name,
         mdns_port=args.port,
         mdns_address=args.mdns_address,
+        mdns_ipv6=ipv6,
         tls_enabled=tls_enabled,
         tunnel_enabled=TUNNEL_ENABLED,
         tunnel_binary=CLOUDFLARED_BINARY,
@@ -146,13 +152,15 @@ def _serve(args: argparse.Namespace) -> int:
         tunnel_hostname=TUNNEL_HOSTNAME,
         tunnel_standalone=distribution.standalone(),
         tunnel_lan_address=tunnel_lan_address,
-        tunnel_origin_port=(args.port if distribution.standalone() or tls_enabled else None),
+        tunnel_origin_port=args.port if http_origin or tls_enabled else None,
         tunnel_state_root=settings_file.active().directory("state"),
         tunnel_log_root=settings_file.active().directory("logs"),
     )
-    sync = _build_sync(args, settings)
-    _run_uvicorn(
-        create_app(settings, sync), host=args.host, port=args.port,
+    with startup_diagnostics.stage("assemble_web"):
+        sync = _build_sync(args, settings)
+        app = create_app(settings, sync)
+    listening.serve(
+        app, sock,
         ssl_certfile=str(args.ssl_certfile) if args.ssl_certfile else None,
         ssl_keyfile=str(args.ssl_keyfile) if args.ssl_keyfile else None,
     )
@@ -296,7 +304,7 @@ def _status(args: argparse.Namespace) -> int:
                 "GROUP BY 1 ORDER BY 2 DESC").fetchall()
             if rows:
                 print(f"    {label:<8}"
-                      + "  ".join(f"{key}={value:,}" for key, value in rows))
+                      + "  ".join(f"{_context_value(key)}={value:,}" for key, value in rows))
     finally:
         connection.close()
 
@@ -495,14 +503,15 @@ def _scan(args: argparse.Namespace) -> int:
         print(_t("notInitialized"))
         return 4
     config = settings_file.active()
-    mounts = {location: tuple(str(mount) for mount in points)
-              for location, points in location_mounts().items()}
+    mounts = location_mount_values()
     try:
         if args.location == "configured" and args.root is None:
             from .platform import root_online, translate_ledger_path
+            from .smb_media import resolve
             for location, declared in config.locations.items():
                 for root in declared:
-                    if not root_online(translate_ledger_path(root)):
+                    # SMB 根按协议探测；本机路径形态的翻译对它只有占位，会被当成离线跳过。
+                    if not root_online(resolve(root) or translate_ledger_path(root)):
                         print(_t("scan.offline", location=location), flush=True)
                         continue
                     scan.scan_location(args.db, location, root, declared_roots=config.locations,
@@ -568,14 +577,16 @@ def _process_library(args: argparse.Namespace) -> int:
     from .task_runs import cli_run, declared_rows
     _require_readable_settings()
     config = settings_file.active()
-    with cli_run('library-processing', args.db, label='资料处理') as handle:
+    with cli_run('library-processing', args.db,
+                 label=interface_text.text('server:labels.cli.libraryProcessing')) as handle:
         from .jobs import JobCancelled
         try:
             result = process_library(config, args.db, config.directory('generated'),
                                      config.directory('generated') / 'covers', location=args.location,
                                      database=LedgerDatabase(args.db), report=_processing_printer())
         except JobCancelled:
-            handle.finish('cancelled', error='用户停止任务')
+            handle.finish('cancelled', error=interface_text.text('server:errors.processingControl.userStopped'),
+                          error_code='errors.processingControl.userStopped')
             print(_t("process.cancelled"))
             return 130
         rows = declared_rows(result.get('followups'))
@@ -584,9 +595,13 @@ def _process_library(args: argparse.Namespace) -> int:
             print(_t("process.followups", declared=len(rows), queued=len(queued['queued']),
                      duplicates=queued['duplicates']), flush=True)
         complete = result['status'] == 'complete'
+        failure = {} if complete else (
+            {'error': str(result['error']), 'error_code': result.get('error_code'),
+             'error_params': result.get('error_params')} if result.get('error')
+            else {'error': interface_text.text('server:errors.cli.processingIncomplete'),
+                  'error_code': 'errors.cli.processingIncomplete'})
         handle.finish('succeeded' if complete else 'failed',
-                      summary={'followups': len(queued['queued'])},
-                      error='' if complete else str(result.get('error') or '资料处理未完成'))
+                      summary={'followups': len(queued['queued'])}, **failure)
     return 0 if complete else 1
 
 
@@ -630,6 +645,19 @@ def _announce_token(config: settings_file.PeachConfig) -> None:
     print(_t("token.lanHint"))
 
 
+#: 情境层取值（账本里的英文 id，ADR-0162）的显示名；表里没有的（`4K`、`1080P` 这类通用写法）原样打印。
+CONTEXT_VALUE_CODES = {
+    "portrait": "status.contextValue.portrait", "landscape": "status.contextValue.landscape",
+    "quick": "status.contextValue.quick", "short": "status.contextValue.short",
+    "medium": "status.contextValue.medium", "long": "status.contextValue.long", "low": "status.contextValue.low",
+}
+
+
+def _context_value(value: str) -> str:
+    code = CONTEXT_VALUE_CODES.get(value)
+    return _t(code) if code else value
+
+
 def _token(args: argparse.Namespace) -> int:
     """`peach token` 打印口令，没有就补一份；`--rotate` 换一个。
 
@@ -668,13 +696,14 @@ def _tunnel(args: argparse.Namespace) -> int:
 
     token = auth.resolve_token("", config.directory("secrets"))
     lan_address = args.lan_address
-    if not distribution.standalone() and not lan_address:
+    http_origin = distribution.standalone() or distribution.docker()
+    if not http_origin and not lan_address:
         from .mdns import lan_ipv4
         lan_address = lan_ipv4()
     origin_port = getattr(args, "https_port", None)
     if origin_port is None:
         origin_port = (
-            config.server.port if distribution.standalone()
+            config.server.port if http_origin
             else (8443 if sys.platform == "darwin" else 443)
         )
     plan = tunnel.plan_for_config(
@@ -684,6 +713,7 @@ def _tunnel(args: argparse.Namespace) -> int:
         standalone_mode=distribution.standalone(),
         lan_address=lan_address,
         https_port=origin_port,
+        tls_enabled=not http_origin,
     )
     manager = tunnel.TunnelManager(state_dir, log_dir, wait_timeout=args.timeout)
     # 启动握手本身也要在 try 里：Ctrl-C 打在等待边缘连接的那几十秒上时，子进程已经
@@ -743,6 +773,22 @@ def _doctor(args: argparse.Namespace) -> int:
     from .mount_reachability import source_roots
 
     config = settings_file.active()
+    if operation := getattr(args, "startup_diagnostics", None):
+        from filelock import Timeout
+        from . import startup_diagnostics
+        from .docker_entrypoint import drop_root_for_cli
+
+        drop_root_for_cli()
+        state = config.directory("state")
+        try:
+            result = (startup_diagnostics.snapshot(state) if operation == "status"
+                      else startup_diagnostics.request(state, operation))
+        except (OSError, ValueError, Timeout):
+            print(interface_text.text("server:api.configuration.startupCaptureUnavailable", {},
+                                      interface_text.local_language()), file=sys.stderr)
+            return 1
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result["available"] else 1
     host, port = diagnostics.doctor_endpoint(config)
     settings = PeachSettings(db_path=args.db, host=args.host or host, port=port if args.port is None else args.port,
                              token=auth.read_token(config.directory("secrets")),
@@ -756,11 +802,53 @@ def _doctor(args: argparse.Namespace) -> int:
         print(json.dumps(result, ensure_ascii=False))
     else:
         for check in result["checks"].values():
+            check = diagnostics.localized(check, interface_text.local_language())
             print(f"{check['label']} [{check['status']}] {check['reason']}")
             if check["action"]:
                 print(f"  {check['action']}")
     return 1 if result["status"] == "failed" else 0
 
+
+
+def _configure_ai(args: argparse.Namespace) -> int:
+    import getpass
+    import warnings
+
+    from .docker_entrypoint import drop_root_for_cli
+    from .follow_secrets import CredentialStore
+    from .user_messages import UserValueError
+    from .ai_connections import save_connection
+
+    drop_root_for_cli()
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            key = getpass.getpass(_t("aiConfigure.prompt")).strip()
+    except getpass.GetPassWarning:
+        print(_t("aiConfigure.terminal"), file=sys.stderr)
+        return 1
+    except (EOFError, KeyboardInterrupt):
+        key = ""
+    if not key:
+        print(_t("aiConfigure.cancelled"), file=sys.stderr)
+        return 1
+
+    body = {"provider": args.provider, "model": args.model, "api_key": key}
+    for field in ("base_url", "protocol", "label"):
+        value = getattr(args, field)
+        if value is not None:
+            body[field] = value
+    try:
+        store = CredentialStore(settings_file.active().directory("secrets") / "ai")
+        save_connection(store, body)
+    except UserValueError as error:
+        print(interface_text.text(f"server:{error.code}", error.params, interface_text.local_language()), file=sys.stderr)
+        return 1
+    except OSError:
+        print(_t("aiConfigure.saveFailed"), file=sys.stderr)
+        return 1
+    print(_t("aiConfigure.saved"))
+    return 0
 
 
 def _check_sources(args: argparse.Namespace) -> int:
@@ -772,9 +860,18 @@ def _check_sources(args: argparse.Namespace) -> int:
         print(json.dumps(result, ensure_ascii=False))
     else:
         print(_t("sources.intro"))
+        language = interface_text.local_language()
+
+        def shown(fields: dict, key: str) -> str:
+            # 结果里的文字是 zh-CN 原文，旁边带 code：命令行按本机语言重新渲染，认不出的照原文。
+            code = fields.get(f"{key}_code")
+            original = str(fields.get(key) or "")
+            return interface_text.label(f"server:{code}", original, fields.get(f"{key}_params"), language) if code else original
+
         for source in result["sources"]:
             for target in source["results"]:
-                print(f"{source['label']} / {target['label']} [{target['outcome_label']}] {target.get('message', '')}")
+                print(f"{shown(source, 'label')} / {shown(target, 'label')} [{shown(target, 'outcome_label')}] "
+                      f"{shown(target, 'message')}")
     return 0 if result["ok"] else 1
 
 
@@ -820,6 +917,8 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--host", default=SERVE_HOST)
     serve.add_argument("--redirect-origin", default="", help="HTTP navigation to one HTTPS origin")
     serve.add_argument("--port", type=int, default=SERVE_PORT)
+    serve.add_argument("--ipv4-only", action="store_true",
+                       help="with 0.0.0.0, listen on IPv4 only: no IPv6 connections and no AAAA records")
     serve.add_argument("--db", type=Path, default=DEFAULT_DB)
     serve.add_argument("--token", default="")
     serve.add_argument("--docs", action="store_true")
@@ -833,7 +932,8 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--ledger-sync-seconds", type=float, default=0.0,
                        help=argparse.SUPPRESS)
     serve.add_argument("--mdns-name", default=MDNS_NAME)
-    serve.add_argument("--mdns-address", help="explicit LAN IPv4 to publish")
+    serve.add_argument("--mdns-address",
+                       help="explicit LAN IPv4 to publish; IPv6 follows the same interface")
     serve.add_argument("--ssl-certfile", type=Path)
     serve.add_argument("--ssl-keyfile", type=Path)
     serve.set_defaults(handler=_serve)
@@ -887,7 +987,27 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--db", type=Path, default=DEFAULT_DB)
     doctor.add_argument("--host", help=_t("help.doctorHost"))
     doctor.add_argument("--port", type=int, help=_t("help.doctorPort"))
+    doctor.add_argument("--startup-diagnostics", choices=("status", "restart_recovery", "update_verification", "workflow_probe"),
+                        help=_t("help.doctorStartupDiagnostics"))
     doctor.set_defaults(handler=_doctor)
+
+    from .chatgpt_transfer import manage as manage_chatgpt, run as transfer_chatgpt
+    transfer = commands.add_parser("chatgpt-transfer", help=_t("chatgptTransfer.help"))
+    transfer.add_argument("ssh_host", help=_t("chatgptTransfer.sshHost"))
+    transfer.add_argument("container", help=_t("chatgptTransfer.container"))
+    transfer.add_argument("--share-with-lan", action="store_true", help=_t("chatgptTransfer.shareFlag"))
+    transfer.set_defaults(handler=transfer_chatgpt)
+    sharing = commands.add_parser("chatgpt-manage", help=_t("chatgptTransfer.manage"))
+    sharing.add_argument("action", choices=("share", "unshare", "disconnect"))
+    sharing.set_defaults(handler=manage_chatgpt)
+
+    ai = commands.add_parser("ai-configure", help=_t("help.aiConfigure"))
+    ai.add_argument("provider", help=_t("aiConfigure.provider"))
+    ai.add_argument("model", help=_t("aiConfigure.model"))
+    ai.add_argument("--base-url", help=_t("aiConfigure.baseUrl"))
+    ai.add_argument("--protocol", metavar="{openai,anthropic}", help=_t("aiConfigure.protocol"))
+    ai.add_argument("--label", help=_t("aiConfigure.label"))
+    ai.set_defaults(handler=_configure_ai)
 
     ledger_sync = commands.add_parser("ledger-sync", help="synchronize the local ledger now")
     ledger_sync.add_argument("--db", type=Path, default=DEFAULT_DB)

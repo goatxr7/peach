@@ -216,7 +216,7 @@ class FFmpegCaptureIntegrationTests(unittest.TestCase):
                 capture_output=True, check=True, timeout=20)
             measured = media_probe.measure(str(ffprobe.path), 1, str(source))
             self.assertEqual(measured[1:3], (2276, 1280))
-            self.assertEqual(measured[7:9], ('横屏', '2K'))
+            self.assertEqual(measured[7:9], ('landscape', '2K'))
             for index in range(9):
                 self.assertTrue(frame_capture.capture_with_retry(str(ffmpeg.path), str(source), .1,
                     root / f's{index:02d}.jpg', width=480, decode_options=()))
@@ -234,6 +234,12 @@ class FFmpegCaptureIntegrationTests(unittest.TestCase):
             choice = FFmpegResolver(root).ffmpeg()
             if choice is None:
                 missing_prerequisite('AV1 解码回归需要 FFmpeg')
+            # 门槛验的是随包 FFmpeg 的 libdav1d；本机自装的精简版只有 libaom-av1 时缺的是前置条件。
+            decoders = subprocess.run([str(choice.path), '-hide_banner', '-decoders'],
+                                      capture_output=True, text=True, encoding='utf-8', errors='replace',
+                                      timeout=30).stdout
+            if ' libdav1d ' not in decoders:
+                missing_prerequisite('AV1 解码回归需要带 libdav1d 的 FFmpeg')
             assert_av1_decoder(choice.path, root)
 
     def test_real_small_jpegs_and_unicode_paths_produce_a_grid(self):

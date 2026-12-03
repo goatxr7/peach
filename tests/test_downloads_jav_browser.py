@@ -17,7 +17,7 @@ from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 
-from peach import downloads as dl
+from peach import downloads as dl, interface_text
 from peach.api import create_app
 from peach.config import PROJECT_ROOT, PeachSettings
 from peach.jav_browser import (
@@ -38,10 +38,9 @@ class BrowserTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
-        self.app = create_app(PeachSettings(
-            db_path=fresh_ledger(self.root), configured=True, token="admin-secret",
-            follow_state_root=self.root / "state", secrets_root=self.root / "secrets"))
-        self.addCleanup(self.app.state.http_transport.close)
+        self.db_path = fresh_ledger(self.root)
+        self.queue = self.root / "state" / "jav-browser-queue.json"
+        self.app = self.start_app()
         self.service = self.app.state.jav_browser
         self.downloads = self.app.state.downloads
         self.remote = Mock()
@@ -53,13 +52,21 @@ class BrowserTests(unittest.TestCase):
         self.downloads.credentials.save(dl.CLOUDDRIVE_CREDENTIAL, {"token": "cloud-secret"})
         self.service.search = Mock(return_value={"items": [{"name": "ABC-123 1080p", "uri": MAGNET}]})
         # 通常版页面的特典版探测会问 DMM；用例里一律答没有，需要时单独替换。
-        self.service.edition_probe = Mock(return_value=False)
+        self.service.edition_probe = Mock(return_value=False, **{"whole.return_value": ""})
         self.client = TestClient(self.app, client=("127.0.0.1", 12345))
         self.headers = {"X-Token": "admin-secret"}
         response = self.configure("enable")
         self.assertEqual(response.status_code, 200, response.text)
         self.token = response.json()["token"]
         self.script_headers = {"Authorization": "Bearer " + self.token, "Origin": "https://missav.ws"}
+
+    def start_app(self):
+        """按同一份数据根起一个服务，重启用例用它模拟换版本后的再次启动。"""
+        app = create_app(PeachSettings(
+            db_path=self.db_path, configured=True, token="admin-secret",
+            follow_state_root=self.root / "state", secrets_root=self.root / "secrets"))
+        self.addCleanup(app.state.http_transport.close)
+        return app
 
     def configure(self, action, provider="115"):
         return self.client.post("/api/configuration/jav-browser", headers=self.headers,
@@ -88,6 +95,33 @@ class BrowserTests(unittest.TestCase):
         self.assertTrue(restored.process_one())
         self.assertEqual(restored.status('ABC-123')['state'], 'submitted')
         self.remote.submit.assert_called_once()
+
+    def test_idle_queue_sleeps_until_the_next_retry_and_wakes_on_download_failures(self):
+        """空闲时不再每 30 秒看一次：睡到最近的重试时间，下载任务失败时由下载服务叫醒。"""
+        now = [1_800_000_000.0]
+        self.downloads.clock = lambda: now[0]
+        self.assertIsNone(self.service.idle_wait(), "空队列只等加入叫醒")
+        self.service.search.return_value = {'state': 'error', 'items': [], 'error': '请求超时', 'retry_after': 120.0}
+        self.add()
+        self.service.process_one()
+        self.assertFalse(self.service.process_one())
+        self.assertEqual(self.service.idle_wait(), 120.0)
+        now[0] += 60
+        self.assertEqual(self.service.idle_wait(), 60.0)
+        now[0] += 60
+        self.service.search.return_value = {'items': [{'name': 'ABC-123 1080p', 'uri': MAGNET}]}
+        self.assertTrue(self.service.process_one())
+        self.assertFalse(self.service.process_one())
+        self.assertIsNone(self.service.idle_wait(), "已提交的番号由下载服务负责，不定时扫")
+        task = self.downloads.store.get(self.service.rows['ABC-123']['task_id'])
+        self.service._wake.clear()
+        task.state = dl.FAILED
+        self.downloads.store.save(task)
+        self.assertTrue(self.service._wake.is_set(), "下载任务失败要叫醒入库线程")
+        self.assertEqual(self.service.idle_wait(), 60.0, "到下一次清扫")
+        now[0] += 60
+        self.assertFalse(self.service.process_one())
+        self.assertIsNone(self.service.idle_wait(), "清扫过后回到只等通知")
 
     def test_permanent_search_failure_is_not_automatically_requeued(self):
         self.service.search.return_value = {'state': 'unavailable', 'items': [], 'error': '需要配置索引器'}
@@ -145,6 +179,29 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual((task.provider, task.target, task.code, task.origin),
                          ("115", "/115/Movies", "ABC-123", "browser:" + PAGE))
         self.assertEqual(self.downloads.store.submissions(task.id)[0]["outcome"], "submitted")
+
+    def test_one_click_download_uses_the_configured_edition_before_quality(self):
+        from peach.magnet_chain import Fetcher, _normalise, CHAIN
+        from peach.web_resource_search import auto_resource_search
+
+        preferred_hash = "e" * 40
+        old = _normalise({"uri": MAGNET, "name": "ABC-123 2160p"}, CHAIN[0], "ABC-123")
+        preferred = _normalise({
+            "uri": f"magnet:?xt=urn:btih:{preferred_hash}", "name": "ABC-123-LTX 720p",
+        }, CHAIN[1], "ABC-123")
+        self.downloads.save_settings({
+            **self.downloads.config.payload(), "edition_preferences": ["uncensored-crack"],
+        }, {})
+        self.service.search = auto_resource_search
+        self.add()
+        with patch.object(Fetcher, "__init__", return_value=None), patch.object(Fetcher, "close"), \
+                patch.object(Fetcher, "manko", return_value=[old]), \
+                patch.object(Fetcher, "javdb", return_value=[preferred]), \
+                patch.object(Fetcher, "sukebei", return_value=[]), patch.object(Fetcher, "javbus", return_value=[]):
+            self.assertTrue(self.service.process_one())
+        result = self.status().json()
+        self.assertEqual(result["state"], "submitted")
+        self.assertEqual(self.downloads.store.get(result["task_id"]).info_hash, preferred_hash)
 
     def test_manual_number_queues_without_sending_the_source_page(self):
         response = self.client.post('/api/jav-browser', headers=self.script_headers,
@@ -299,6 +356,81 @@ class BrowserTests(unittest.TestCase):
         restored = JavBrowser(self.app.state.web_contract, search=self.service.search)
         self.assertEqual(restored.status("ABC-123")["state"], "queued")
 
+    def queue_backups(self):
+        return sorted(self.queue.parent.glob("jav-browser-queue.corrupt-*.json"))
+
+    def write_queue(self, payload):
+        for backup in self.queue_backups():
+            backup.unlink()
+        self.queue.write_text(json.dumps(payload), encoding="utf-8")
+
+    def restore_queue(self):
+        return JavBrowser(self.app.state.web_contract, search=self.service.search)
+
+    def test_unreadable_queue_file_is_set_aside_and_the_service_still_starts(self):
+        for raw in (b'{"ABC-123": {"state": ', b'["ABC-123"]', b'\xff\xfe{}'):
+            with self.subTest(raw=raw):
+                for backup in self.queue_backups():
+                    backup.unlink()
+                self.queue.write_bytes(raw)
+                with self.assertLogs("peach.jav_browser", level="WARNING") as logs:
+                    app = self.start_app()
+                self.assertEqual(app.state.jav_browser.rows, {})
+                [backup] = self.queue_backups()
+                self.assertEqual(backup.read_bytes(), raw)
+                self.assertFalse(self.queue.exists())
+                self.assertIn(backup.name, "\n".join(logs.output))
+
+    def test_invalid_queue_rows_are_dropped_and_the_rest_kept(self):
+        valid = {"state": "queued", "provider": "115", "source_url": PAGE}
+        cases = {
+            "未知状态": {"ABP-616": {**valid, "state": "paused"}},
+            "键不是番号": {"not a code": valid},
+            "重试次数无效": {"ABP-616": {**valid, "retry_attempt": 99}},
+            "重试时间无效": {"ABP-616": {**valid, "retry_at": "tomorrow"}},
+            "缺少下载渠道": {"ABP-616": {"state": "queued", "source_url": PAGE}},
+            "不是对象": {"ABP-616": "queued"},
+        }
+        for label, bad in cases.items():
+            with self.subTest(label):
+                self.write_queue({"ABC-123": valid, **bad})
+                with self.assertLogs("peach.jav_browser", level="WARNING") as logs:
+                    restored = self.restore_queue()
+                self.assertEqual(restored.rows, {"ABC-123": valid})
+                [backup] = self.queue_backups()
+                self.assertEqual(json.loads(backup.read_text(encoding="utf-8")), {"ABC-123": valid, **bad})
+                self.assertIn("dropped 1 ", logs.output[0])
+                self.assertIn(backup.name, logs.output[0])
+                # 保留的行已经写回，下一次启动不再告警，也不再留底。
+                self.assertEqual(json.loads(self.queue.read_text(encoding="utf-8")), {"ABC-123": valid})
+                with self.assertNoLogs("peach.jav_browser", level="WARNING"):
+                    self.restore_queue()
+                self.assertEqual(len(self.queue_backups()), 1)
+
+    def test_unknown_fields_are_kept_and_old_code_spellings_move_to_the_current_key(self):
+        valid = {"state": "queued", "provider": "115", "source_url": PAGE}
+        self.write_queue({"abp-616": {**valid, "added_by_a_newer_version": 1}, "HEYZO-123": valid,
+                          "ABC-123": {**valid, "retry_attempt": 1, "retry_at": "2026-01-01T00:00:00+00:00"}})
+        with self.assertNoLogs("peach.jav_browser", level="WARNING"):
+            restored = self.restore_queue()
+        self.assertEqual(list(restored.rows), ["ABP-616", "HEYZO-0123", "ABC-123"])
+        self.assertEqual(restored.rows["ABP-616"]["added_by_a_newer_version"], 1)
+        self.assertEqual(self.queue_backups(), [])
+
+    def test_overlong_queue_drops_rows_recorded_elsewhere_before_other_ended_and_pending_ones(self):
+        valid = {"state": "queued", "provider": "115", "source_url": PAGE}
+        no_match = {f"ABC-{number}": {**valid, "state": "no_match"} for number in range(1000, 1900)}
+        submitted = {f"ABD-{number}": {**valid, "state": "submitted"} for number in range(100, 200)}
+        pending = {f"ABP-{number}": valid for number in range(100, 151)}
+        self.write_queue({**submitted, **no_match, **pending})
+        with self.assertLogs("peach.jav_browser", level="WARNING") as logs:
+            restored = self.restore_queue()
+        self.assertEqual(len(restored.rows), 1000)
+        self.assertNotIn("ABD-100", restored.rows)
+        self.assertTrue(set(no_match) | set(pending) <= set(restored.rows))
+        self.assertEqual(len(self.queue_backups()), 1)
+        self.assertIn("dropped 51 ", logs.output[0])
+
     def test_owned_video_is_not_queued_or_searched(self):
         with self.app.state.web_contract.database.write_transaction() as connection:
             connection.execute("INSERT INTO asset(path,name,location,medium,code) VALUES(?,?,?,?,?)",
@@ -362,7 +494,7 @@ class BrowserTests(unittest.TestCase):
             response = self.client.get("/api/jav-browser/identify", params={"source_url": source}, headers=self.script_headers)
             self.assertEqual(response.status_code, 200, response.text)
             return response.json()
-        self.service.edition_probe = Mock(side_effect=lambda cid: cid == "1sdjs00304")
+        self.service.edition_probe = Mock(side_effect=lambda cid: cid == "1sdjs00304", **{"whole.return_value": ""})
         self.assertEqual(identify("https://video.dmm.co.jp/av/content/?id=1sdjs00304v")["edition"], "bonus")
         self.assertEqual(identify("https://clip.fanza.jp/moment?id=img-sdjs00304v-001")["edition"], "bonus")
         self.assertEqual(identify("https://video.dmm.co.jp/av/content/?id=1sdjs00304")["edition"], "regular")
@@ -370,6 +502,35 @@ class BrowserTests(unittest.TestCase):
         self.assertNotIn("edition", identify("https://www.mgstage.com/product/product_detail/300MIUM-1239/"))
         # 特典版页面看商品号就够，只有通常版 DMM 页面才问。
         self.assertEqual([call.args[0] for call in self.service.edition_probe.call_args_list], ["1sdjs00304", "ssis00519"])
+
+    def test_a_part_product_counts_as_the_whole_release_only_when_dmm_sells_the_whole(self):
+        """`sora00613a` 是整片 `sora00613` 的分段；`1dandy00851c` 没有整片，尾字母是另一部作品。"""
+        probe = EditionProbe(self.root, clock=lambda: 0.0)
+        asked = []
+        probe._ask = lambda cid: asked.append(cid) or cid == "sora00613"
+        self.assertEqual(probe.whole("sora00613a"), "sora00613")
+        self.assertEqual(probe.whole("sora00613b"), "sora00613")
+        self.assertEqual(probe.whole("1dandy00851c"), "")
+        self.assertEqual(probe.whole("1sdjs00304v"), "", "特典版另有规则")
+        self.assertEqual(probe.whole("ssis00519"), "", "没有尾字母的不问")
+        self.assertEqual(asked, ["sora00613", "1dandy00851"])
+        self.service.edition_probe = probe
+
+        def identify(source):
+            response = self.client.get("/api/jav-browser/identify", params={"source_url": source}, headers=self.script_headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()["code"]
+        self.assertEqual(identify("https://video.dmm.co.jp/av/content/?id=sora00613a"), "SORA-613")
+        self.assertEqual(identify("https://video.dmm.co.jp/av/content/?id=1dandy00851c"), "DANDY-851C")
+        # 之前按分段番号失败的那一行，重试时按整片添加并由整片接替；搜索用整片番号。
+        self.service.rows["SORA-613A"] = {"state": "failed", "provider": "115", "source_url": "", "message": "x"}
+        response = self.add("SORA-613A", source_url="https://video.dmm.co.jp/av/content/?id=sora00613a")
+        self.assertEqual((response.status_code, response.json()["code"]), (200, "SORA-613"))
+        self.assertNotIn("SORA-613A", self.service.rows)
+        self.service.search.return_value = {"items": [{"name": "SORA-613 1080p", "uri": MAGNET}]}
+        self.service.process_one()
+        self.service.search.assert_called_once_with(self.app.state.web_contract, {"code": "SORA-613", "goal": "quality"})
+        self.assertEqual(self.service.rows["SORA-613"]["state"], "submitted")
 
     def test_edition_probe_asks_each_product_once_and_pauses_after_a_failure(self):
         clock = [0.0]
@@ -390,6 +551,16 @@ class BrowserTests(unittest.TestCase):
         self.assertFalse(probe("ssis00519"))
         self.assertEqual(asked, ["1sdjs00304v", "broken00001v", "ssis00519v"])
 
+    def test_verified_javbus_pages_match_forum_names_and_edition_suffixes(self):
+        for name in ('第一會所新片@SIS001@546EXM-001', '546EXM-001J', 'EXM-001-UNCENSORED-LEAK'):
+            item = {'name': name, 'uri': 'magnet:?xt=urn:btih:' + 'a' * 40,
+                    'source': 'JavBus', 'source_url': 'https://www.javbus.com/EXM-001'}
+            with self.subTest(name=name):
+                self.assertIs(_download_candidate([item], 'EXM-001'), item)
+        item = {**item, 'name': '546EXM-001J'}
+        self.assertIsNone(_download_candidate([{**item, 'source_url': 'https://www.javbus.com/EXM-002'}], 'EXM-001'))
+        self.assertIsNone(_download_candidate([{**item, 'source_url': 'https://example.test/EXM-001'}], 'EXM-001'))
+
     def test_no_match_requires_an_explicit_retry(self):
         self.service.search.return_value = {"items": []}
         self.add()
@@ -400,6 +571,198 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(self.add().json()["state"], "queued")
         self.service.process_one()
         self.assertEqual(self.service.search.call_count, 2)
+
+    def wants(self):
+        with self.service.contract.database.read_connection() as connection:
+            return [tuple(row) for row in connection.execute("SELECT code_key, origin, state FROM want_item")]
+
+    def test_no_match_adds_the_code_to_wants_unless_the_setting_is_off(self):
+        self.service.search.return_value = {"items": []}
+        self.assertIsNone(self.status().json()["want"])
+        self.add()
+        self.service.process_one()
+        self.assertEqual(self.wants(), [("ABC-123", "code", "wanted")])
+        # 这次没搜到记作一次查找，想要的定时查找从这里起算间隔。
+        with self.service.contract.database.read_connection() as connection:
+            self.assertEqual(tuple(connection.execute(
+                "SELECT last_search_outcome, last_search_at IS NOT NULL FROM want_item").fetchone()), ("none", 1))
+        self.assertEqual(self.status().json()["want"], {"phase": "searching"})
+        self.assertTrue(self.client.get("/api/configuration/jav-browser", headers=self.headers).json()["want_on_no_match"])
+        # 关掉之后没搜到的只留在队列里；重试同一个番号也不会补登记。
+        response = self.client.post("/api/settings", headers=self.headers, json={"javBrowserWantOnNoMatch": False})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertFalse(self.client.get("/api/configuration/jav-browser", headers=self.headers).json()["want_on_no_match"])
+        self.add("ABP-616")
+        self.service.process_one()
+        self.assertEqual(self.service.rows["ABP-616"]["state"], "no_match")
+        self.assertEqual(self.wants(), [("ABC-123", "code", "wanted")])
+
+    def browsing_rows(self):
+        import sqlite3
+        from contextlib import closing
+        path = self.service.browsing.path
+        if not path.is_file():
+            return []
+        with closing(sqlite3.connect(path)) as db:
+            return [(kind, subject, site, json.loads(names)) for kind, subject, site, names in
+                    db.execute("SELECT kind,subject,site,names FROM browse_visit ORDER BY id")]
+
+    def test_userscript_browsing_is_recorded_only_when_the_script_asks(self):
+        from datetime import UTC, datetime, timedelta
+        from peach.entities import upsert_asset_entity
+        self.service.contract.taste_history_store = self.root / "taste" / "history.sqlite"
+        with self.service.contract.database.write_transaction() as connection:
+            asset_id = connection.execute('INSERT INTO asset(path,name,location,medium,code) VALUES(?,?,?,?,?)',
+                                          ('R:\\Media\\ABC-123.mp4', 'ABC-123.mp4', 'local', 'video', 'ABC-123')).lastrowid
+            person = upsert_asset_entity(connection, asset_id=asset_id, kind='performer', name='测试演员',
+                                         role='performer', source='user:test')
+        now = [datetime(2026, 11, 15, 1, 0, tzinfo=UTC)]
+        self.service.browsing.clock = lambda: now[0]
+        query = lambda code, **extra: self.client.get("/api/jav-browser", params={"code": code, **extra},
+                                                      headers=self.script_headers)
+        # 列表面板与旧版用户脚本不带 record，回答照旧，什么也不记。
+        self.assertEqual(query("ABC-123").status_code, 200)
+        self.assertEqual(self.browsing_rows(), [])
+        # 刷新与追踪进度的轮询在 30 分钟里只算一次；名字取自本机认得的出演者。
+        self.assertEqual(query("ABC-123", record=1).json()["code"], "ABC-123")
+        query("ABC-123", record=1)
+        self.assertEqual(self.browsing_rows(), [("work", "ABC-123", "", ["测试演员"])])
+        now[0] += timedelta(minutes=31)
+        query("ABC-123", record=1)
+        self.assertEqual(len(self.browsing_rows()), 2)
+        query("SSIS-001", record=1)
+        self.assertEqual(self.browsing_rows()[-1], ("work", "SSIS-001", "", []))
+        identified = self.client.get("/api/jav-browser/identify", headers=self.script_headers,
+                                     params={"source_url": "https://video.dmm.co.jp/av/content/?id=abp00001", "record": 1})
+        self.assertEqual(identified.status_code, 200, identified.text)
+        self.assertEqual(self.browsing_rows()[-1][:3], ("work", "ABP-001", "video.dmm.co.jp"))
+        page = "https://javdb.com/actors/AbCd1"
+        response = self.client.get("/api/jav-browser/performer", headers=self.script_headers,
+                                   params={"source_url": page, "names": ["测试演员"], "record": 1})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self.browsing_rows()[-1], ("performer", page, "javdb.com", ["测试演员"]))
+        # 只读汇总：按番号、按女优各档由弱到强。
+        signals = self.client.get("/api/taste/signals", params={"code": "abc-123"}, headers=self.headers).json()
+        self.assertEqual([level["level"] for level in signals["levels"]], ["browse", "download", "want", "follow", "watch"])
+        self.assertEqual(signals["levels"][0]["count"], 2)
+        self.assertEqual(signals["levels"][4]["assets"], 1)
+        browse = self.client.get("/api/taste/signals", params={"performer": person}, headers=self.headers).json()["levels"][0]
+        self.assertEqual((browse["count"], browse["works"], browse["pages"]), (3, 1, 1))
+        self.assertEqual(self.client.get("/api/taste/signals", params={"performer": "x"}, headers=self.headers).status_code, 400)
+
+    def test_a_failed_search_is_not_added_to_wants(self):
+        self.service.search.return_value = {"state": "unavailable", "items": [], "error": "需要配置索引器"}
+        self.add()
+        self.service.process_one()
+        self.assertEqual(self.status().json()["state"], "failed")
+        self.assertEqual(self.wants(), [])
+
+    def test_an_unanswered_source_retries_on_its_cooldown_even_when_the_indexer_answered(self):
+        now = [1_800_000_000.0]
+        self.downloads.clock = lambda: now[0]
+        # 2026-11 实测形态：JavDB 冷却中未取得，后备索引器答复了但候选全被筛掉，合并后是 ready、无报错。
+        self.service.search.return_value = {
+            "ok": True, "state": "ready", "items": [], "error": "", "warnings": ["JavDB：未取得"],
+            "unfetched_sources": ["JavDB"], "retry_after": 900.0}
+        self.add()
+        self.add("ABP-616")
+        self.service.process_one()
+        status = self.status().json()
+        self.assertEqual((status["state"], status["retry_attempt"], status["message"]),
+                         ("queued", 1, "JavDB 搜索失败，等待自动重试"))
+        self.assertEqual(status["retry_at"], dl.iso(now[0] + 900))
+        self.assertEqual(self.wants(), [])
+        # 只是一个来源没答复，不暂停整条队列：下一个番号照常搜索。
+        self.assertTrue(self.service.process_one())
+        self.assertEqual(self.service.search.call_args.args[1]["code"], "ABP-616")
+        for _ in range(8):
+            now[0] += 1800
+            self.service.process_one()
+        self.assertEqual(self.service.search.call_count, 8)
+        status = self.status().json()
+        self.assertEqual((status["state"], status["retry_exhausted"]), ("failed", True))
+        self.assertEqual(status["message"], "JavDB 自动重试 3 次后仍无法完成搜索")
+        self.assertNotIn("sources_complete", self.service.rows["ABC-123"])
+        self.assertEqual(self.wants(), [])
+        now[0] += 3600
+        self.assertFalse(self.service.process_one())
+
+    def test_a_long_source_pause_settles_on_the_other_sources_and_rechecks_after_it_recovers(self):
+        """来源要停一小时以上时不干等：按其余来源记无资源、加入想要，来源恢复后再查一次。"""
+        now = [1_800_000_000.0]
+        self.downloads.clock = lambda: now[0]
+        self.service.search.return_value = {
+            "ok": True, "state": "ready", "items": [], "error": "", "warnings": ["JavDB：未取得"],
+            "unfetched_sources": ["JavDB"], "retry_after": 6 * 3600.0}
+        self.add()
+        self.service.process_one()
+        status = self.status().json()
+        self.assertEqual((status["state"], status["message"]),
+                         ("no_match", "其余来源没找到。JavDB 搜索失败，恢复后自动补查"))
+        self.assertNotIn("retry_at", status)
+        self.assertEqual(self.wants(), [("ABC-123", "code", "wanted")])
+        with self.service.contract.database.read_connection() as connection:
+            self.assertEqual(tuple(connection.execute(
+                "SELECT last_search_outcome, search_count FROM want_item").fetchone()), ("error", 0))
+        # 来源恢复前清扫不重查，不去撞其余来源。
+        now[0] += 3 * 3600
+        self.assertFalse(self.service.process_one())
+        self.assertEqual(self.service.search.call_count, 1)
+        self.assertGreater(self.service.idle_wait(), 0)
+        # 恢复之后重查一次，这次来源都答了就按普通无资源收尾。
+        now[0] += 3 * 3600 + 60
+        self.service.search.return_value = {"items": []}
+        self.assertTrue(self.service.process_one())
+        self.service.process_one()
+        self.assertEqual(self.service.search.call_count, 2)
+        self.assertEqual(self.status().json()["state"], "no_match")
+        self.assertTrue(self.service.rows["ABC-123"]["sources_complete"])
+
+    def test_a_failed_search_names_its_reason(self):
+        self.service.search.return_value = {"ok": False, "state": "unavailable", "items": [], "error": "x",
+                                            "error_code": "labels.resourceSearch.noIndexer", "error_params": {}}
+        self.add()
+        self.service.process_one()
+        status = self.status().json()
+        self.assertEqual(status["state"], "failed")
+        self.assertTrue(status["message"].startswith("资源搜索失败："), status["message"])
+
+    def test_no_match_recorded_before_the_source_check_is_searched_again_once(self):
+        now = [1_800_000_000.0]
+        self.downloads.clock = lambda: now[0]
+        self.service.path.parent.mkdir(parents=True, exist_ok=True)
+        self.service.path.write_text(json.dumps({
+            "ABC-123": {"state": "no_match", "provider": "115", "source_url": PAGE,
+                        "message": "未找到可自动下载的磁力，可重试", "ended_at": "2026-11-13T08:00:00+00:00"},
+            "ABP-616": {"state": "no_match", "provider": "115", "source_url": "", "sources_complete": True},
+        }), encoding="utf-8")
+        search = Mock(return_value={"items": [{"name": "ABC-123 1080p", "uri": MAGNET}]})
+        restored = JavBrowser(self.service.contract, search=search)
+        self.assertTrue(restored.process_one())
+        search.assert_called_once()
+        self.assertEqual(search.call_args.args[1]["code"], "ABC-123")
+        self.assertEqual(restored.status("ABC-123")["state"], "submitted")
+        now[0] += 120
+        self.assertFalse(restored.process_one())
+        self.assertEqual(restored.rows["ABP-616"]["state"], "no_match")
+        search.assert_called_once()
+
+    def test_the_userscript_can_add_a_code_to_wants_directly(self):
+        # 与想要清单「按番号添加」同一入口：登记后立即起一轮取资料。
+        with patch("peach.web_wants.start_scrape") as scrape:
+            response = self.client.post("/api/jav-browser/want", headers=self.script_headers, json={"code": "abc-123"})
+            self.assertEqual(response.status_code, 200, response.text)
+            scrape.assert_called_once()
+            again = self.client.post("/api/jav-browser/want", headers=self.script_headers, json={"code": "ABC-123"})
+        body = response.json()
+        self.assertEqual((body["code"], body["state"], body["want"]), ("ABC-123", "idle", {"phase": "searching", "created": True}))
+        self.assertEqual(again.json()["want"], {"phase": "searching", "created": False})
+        self.assertEqual(self.wants(), [("ABC-123", "code", "wanted")])
+        identified = self.client.get("/api/jav-browser/identify", headers=self.script_headers,
+                                     params={"source_url": "https://video.dmm.co.jp/av/content/?id=abc00123"})
+        self.assertEqual(identified.json().get("want"), {"phase": "searching"}, identified.text)
+        refused = self.client.post("/api/jav-browser/want", headers={"Origin": "https://missav.ws"}, json={"code": "ABC-123"})
+        self.assertIn(refused.status_code, (401, 403))
 
     def test_magnet_failure_can_switch_to_the_next_magnet_until_none_are_left(self):
         other_hash = "b" * 40
@@ -425,6 +788,56 @@ class BrowserTests(unittest.TestCase):
         self.downloads.store.save(task)
         self.assertEqual(self.add(switch=True).json()["state"], "queued")
         self.service.process_one()
+        exhausted = self.status().json()
+        self.assertEqual((exhausted["state"], exhausted["message"]), ("no_match", "没有其他可用磁力，可在 Peach 手动选择资源"))
+
+    def test_magnet_failures_switch_to_the_next_candidate_without_waiting_for_the_user(self):
+        hashes = [HASH, *(letter * 40 for letter in "bcdef")]
+        items = [{"name": f"ABC-123 {index}", "uri": f"magnet:?xt=urn:btih:{value}&dn=ABC-123"}
+                 for index, value in enumerate(hashes)]
+        self.service.search.return_value = {"items": items}
+        self.add()
+        self.service.process_one()
+
+        def fail_current(failure="no_source"):
+            task = self.downloads.store.get(self.status().json()["task_id"])
+            task.state, task.failure, task.failure_detail = dl.FAILED, failure, "没有可用下载源"
+            self.downloads.store.save(task)
+            self.service._swept_at = float("-inf")
+            return task.info_hash
+
+        # 每次磁力失败都跳过它交下一个候选，不用用户点「换一个磁力」。
+        tried = []
+        for failure in ("no_source", "invalid_link", "mismatch"):
+            tried.append(fail_current(failure))
+            self.assertTrue(self.service.process_one())
+            self.assertEqual(self.service.search.call_args.args[1]["skip"], tried)
+            self.assertEqual(self.status().json()["state"], "submitted")
+        self.assertEqual(self.downloads.store.get(self.status().json()["task_id"]).info_hash, hashes[3])
+        # 自动换满三次后停下，留给用户决定；状态仍是磁力问题，脚本给「换一个磁力」。
+        fail_current()
+        self.assertFalse(self.service.process_one())
+        stopped = self.status().json()
+        self.assertEqual((stopped["state"], stopped["cause"]), ("failed", "magnet"))
+        # 用户手动换磁力时沿用已跳过的名单，接着交下一个候选。
+        self.assertEqual(self.add(switch=True).json()["state"], "queued")
+        self.service.process_one()
+        self.assertEqual(self.downloads.store.get(self.status().json()["task_id"]).info_hash, hashes[4])
+
+    def test_automatic_magnet_switch_ends_as_no_other_magnet_when_candidates_run_out(self):
+        other = "b" * 40
+        self.service.search.return_value = {"items": [{"name": "ABC-123 1080p", "uri": MAGNET},
+                                                      {"name": "ABC-123 720p", "uri": f"magnet:?xt=urn:btih:{other}&dn=ABC-123"}]}
+        self.add()
+        self.service.process_one()
+        for expected in (other, None):
+            task = self.downloads.store.get(self.status().json()["task_id"])
+            task.state, task.failure = dl.FAILED, "rejected"
+            self.downloads.store.save(task)
+            self.service._swept_at = float("-inf")
+            self.assertTrue(self.service.process_one())
+            if expected:
+                self.assertEqual(self.downloads.store.get(self.status().json()["task_id"]).info_hash, expected)
         exhausted = self.status().json()
         self.assertEqual((exhausted["state"], exhausted["message"]), ("no_match", "没有其他可用磁力，可在 Peach 手动选择资源"))
 
@@ -462,18 +875,227 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(dispatch.call_args.args[0].id, task.id)
 
     def test_cloud_failure_is_visible_and_a_manual_retry_uses_existing_task(self):
-        self.remote.submit.side_effect = dl.DownloadError("config", "errors.downloadsClouddrive.tokenMissing")
+        self.remote.submit.side_effect = dl.classify_remote_message("任务已存在")
         self.add()
         self.service.process_one()
         failed = self.status().json()
         self.assertEqual(failed["state"], "failed")
-        self.assertEqual((failed["failure"], failed["cause"]), ("config", "cloud"))
-        self.assertEqual(failed["message"], "还没有填 CloudDrive2 的 API 令牌")
+        self.assertEqual((failed["failure"], failed["cause"]), ("duplicate", "cloud"))
+        self.assertEqual(failed["message"], "远端已有同一个任务：任务已存在")
         self.remote.submit.side_effect = None
         self.add()
         self.service.process_one()
         result = self.status().json()
         self.assertEqual((result["state"], result["task_id"]), ("submitted", failed["task_id"]))
+
+    def test_failures_a_short_retry_can_fix_go_back_to_the_queue_without_a_click(self):
+        self.add()
+        self.service.process_one()
+        task_id = self.status().json()["task_id"]
+
+        def fail(failure, detail):
+            task = self.downloads.store.get(task_id)
+            task.state, task.failure, task.failure_detail = dl.FAILED, failure, detail
+            self.downloads.store.save(task)
+            self.service._swept_at = float("-inf")
+
+        # 网盘没收下：自动再交，最多两次，之后留给用户。
+        for _ in range(2):
+            fail("not_accepted", "网盘没有收下这个任务")
+            self.assertTrue(self.service.process_one())
+            self.assertEqual((self.status().json()["state"], self.status().json()["task_id"]), ("submitted", task_id))
+        fail("not_accepted", "网盘没有收下这个任务")
+        self.assertFalse(self.service.process_one())
+        self.assertEqual(self.status().json()["state"], "failed")
+        # 磁力本身的问题改为跳过换下一个候选，见 test_magnet_failures_switch_to_the_next_candidate_without_waiting_for_the_user。
+        # 升级前空间不足被记成 rejected：按原文认回来，不限次数放回队列。
+        fail("rejected", "提交离线任务失败：api error: code: 190031, message: 云空间不足")
+        self.assertTrue(self.service.process_one())
+        self.assertEqual(self.status().json()["state"], "submitted")
+        self.assertEqual(self.remote.submit.call_count, 4)
+
+    def test_broken_cloud_settings_pause_the_channel_until_a_probe_succeeds(self):
+        self.remote.submit.side_effect = dl.DownloadError("config", "errors.downloadsClouddrive.tokenMissing")
+        self.add()
+        self.service.process_one()
+        waiting = self.status().json()
+        self.assertEqual((waiting["state"], waiting["paused"]["failure"]), ("queued", "config"))
+        paused = self.listed()["paused"]
+        self.assertEqual([(row["reason"], row["tone"]) for row in paused],
+                         [("还没有填 CloudDrive2 的 API 令牌", "warning")])
+        self.assertEqual(waiting["message"], paused[0]["message"])
+        self.assertFalse(self.service.process_one())
+        # 令牌补上后，到了试探时间拿同一个磁力再交一次。
+        self.remote.submit.side_effect = None
+        start = time.time()
+        self.downloads.clock = lambda: start + 601
+        self.service.process_one()
+        self.assertEqual(self.status().json()["state"], "submitted")
+        self.assertEqual(self.remote.submit.call_count, 2)
+
+    def test_cloud_probe_connection_failure_is_visible_until_the_channel_is_reachable(self):
+        catalog = self.downloads.channel_snapshot()
+        unavailable = dl.DownloadError("network", "errors.downloadsClouddrive.unreachable", {
+            "action": {"code": "labels.downloadsClouddrive.action.verifyToken"}, "details": "Connection refused"})
+        self.downloads.channel_catalog = lambda: {
+            "providers": [], "problems": [], "channel_errors": {"clouddrive": unavailable}}
+        self.add()
+        self.assertTrue(self.service.process_one())
+        waiting = self.status().json()
+        paused = self.listed()["paused"][0]
+        self.assertEqual((waiting["state"], paused["failure"], paused["tone"]), ("queued", "network", "warning"))
+        self.assertEqual(paused["reason"], "CloudDrive2 拒绝连接")
+        self.assertEqual(waiting["paused"]["message"], paused["message"])
+        self.service.search.assert_not_called()
+
+        self.downloads.channel_catalog = lambda: catalog
+        self.service.search.return_value = {"items": []}
+        start = self.downloads.clock()
+        self.downloads.clock = lambda: start + 601
+        self.assertTrue(self.service.process_one())
+        self.assertEqual(self.status().json()["state"], "no_match")
+        self.assertEqual(self.listed()["paused"], [])
+        self.remote.submit.assert_not_called()
+
+    def test_an_unavailable_search_source_pauses_the_whole_queue(self):
+        self.service.search.return_value = {"items": [], "state": "unavailable", "retry_after": 300}
+        for code in ("ABC-123", "ABC-124"):
+            self.add(code)
+        self.service.process_one()
+        # 后面的番号不再各自撞同一个故障，也不耗它们自己的重试次数。
+        self.assertFalse(self.service.process_one())
+        self.assertEqual(self.service.search.call_count, 1)
+        second = self.client.get("/api/jav-browser", params={"code": "ABC-124"}, headers=self.script_headers).json()
+        self.assertEqual((second["state"], second["paused"]["failure"]), ("queued", "search"))
+        self.assertNotIn("retry_attempt", second)
+        self.assertEqual([(row["provider"], row["waiting"], row["tone"]) for row in self.listed()["paused"]],
+                         [("search", 2, "warning")])
+        self.service.search.return_value = {"items": [{"name": "ABC-123 1080p", "uri": MAGNET}]}
+        start = time.time()
+        self.downloads.clock = lambda: start + 301
+        self.assertTrue(self.service.process_one())
+        self.assertEqual(self.listed()["paused"], [])
+
+    def test_a_search_pause_names_the_source_it_waits_for(self):
+        """直连来源没查成、后备索引器也没答上时，排着的番号与提示框点名那个来源，不说「资源搜索暂不可用」。"""
+        self.service.search.return_value = {"items": [], "state": "unavailable", "retry_after": 3 * 3600.0,
+                                            "error": "x", "error_code": "labels.resourceSearch.noIndexer",
+                                            "unfetched_sources": ["JavDB"]}
+        for code in ("ABC-123", "ABC-124"):
+            self.add(code)
+        self.service.process_one()
+        self.assertEqual(self.service.rows["ABC-123"]["message"], "JavDB 搜索失败，等待自动重试")
+        for code in ("ABC-123", "ABC-124"):
+            status = self.client.get("/api/jav-browser", params={"code": code}, headers=self.script_headers).json()
+            self.assertEqual(status["message"], "JavDB 搜索失败，已暂停；到时自动继续")
+        self.assertEqual([(row["reason"], row["message"]) for row in self.listed()["paused"]],
+                         [("JavDB 搜索失败", "JavDB 搜索失败，已暂停；到时自动继续")])
+
+    def test_a_search_pause_explains_the_connection_failure_on_the_list_and_in_details(self):
+        from peach.coded_text import Said
+
+        failure = Said('labels.magnetChain.sourceFailed', source='sukebei',
+                       error=Said('labels.resourceSearch.connectionFailed'))
+        self.service.search.return_value = {"items": [], "state": "error", "retry_after": 0,
+                                            "unfetched_sources": ["sukebei"], "source_failures": [failure],
+                                            "connection_checks": ["sukebei"]}
+        self.add()
+        self.service.process_one()
+        row = self.service.rows["ABC-123"]
+        self.assertEqual(row["message"], "sukebei：无法访问，等待自动重试")
+        self.assertEqual(row["message_params"]["error"]["params"]["failures"], [failure.phrase])
+        expected = "sukebei：无法访问，已暂停；到时自动继续"
+        self.assertEqual(self.status().json()["message"], expected)
+        self.assertEqual(self.listed()["paused"][0]["message"], expected)
+        recovery = {"kind": "source_connection", "source": "sukebei"}
+        self.assertEqual(self.status().json()["paused"]["recovery"], recovery)
+        self.assertEqual(self.listed()["paused"][0]["recovery"], recovery)
+
+    def test_a_saved_search_retry_without_failure_details_uses_the_updated_message(self):
+        self.add()
+        self.service.rows["ABC-123"].update(
+            message="sukebei 未取得，等待自动重试", message_code="labels.javBrowser.sourcesWaiting",
+            message_params={"sources": "sukebei"})
+        self.assertEqual(self.status().json()["message"], "sukebei 搜索失败，等待自动重试")
+        self.assertEqual(self.service.rows["ABC-123"]["message"], "sukebei 未取得，等待自动重试")
+
+    def test_a_search_pause_without_a_source_to_name_says_the_search_error(self):
+        self.service.search.return_value = {"items": [], "state": "unavailable", "retry_after": 300,
+                                            "error": "x", "error_code": "labels.resourceSearch.noIndexer"}
+        self.add()
+        self.service.process_one()
+        indexer = interface_text.text("server:labels.resourceSearch.noIndexer")
+        self.assertEqual(self.service.rows["ABC-123"]["message"], f"资源搜索失败：{indexer}；等待自动重试")
+        self.assertEqual(self.status().json()["message"], f"资源搜索失败：{indexer}，已暂停；到时自动继续")
+
+    def listed(self):
+        response = self.client.get("/api/jav-browser/active", headers=self.script_headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()
+
+    def test_full_storage_pauses_the_channel_keeps_titles_queued_and_resumes_after_a_probe(self):
+        def by_code(contract, query):
+            digest = hashlib.sha1(query["code"].encode()).hexdigest()
+            return {"items": [{"name": f"{query['code']} 1080p", "uri": f"magnet:?xt=urn:btih:{digest}"}]}
+
+        self.service.search = Mock(side_effect=by_code)
+        self.remote.submit.side_effect = dl.classify_remote_message("code: 190031, message: 云空间不足")
+        for code in ("ABC-123", "ABC-124"):
+            self.assertEqual(self.add(code).json()["state"], "queued")
+        self.assertTrue(self.service.process_one())
+        first = self.status().json()
+        self.assertEqual((first["state"], first["paused"]["failure"], first["message"]),
+                         ("queued", "storage", "网盘空间不足，已暂停；扩容或清理后自动继续"))
+        self.assertNotIn("task_id", first)
+        # 暂停期间后面的番号不搜索也不提交，不会一个接一个地失败。
+        self.assertFalse(self.service.process_one())
+        self.assertEqual((self.service.search.call_count, self.remote.submit.call_count), (1, 1))
+        paused = self.listed()["paused"]
+        self.assertEqual([(row["provider"], row["waiting"], row["failure"], row["reason"], row["hint"]) for row in paused],
+                         [("115", 2, "storage", "网盘空间不足", "扩容或清理后自动继续")])
+        # 到了试探时间拿排在最前的番号再交一次；网盘恢复了就解除暂停，后面的接着处理。
+        self.remote.submit.side_effect = None
+        start = time.time()
+        self.downloads.clock = lambda: start + 601
+        self.assertTrue(self.service.process_one())
+        self.assertEqual(self.status().json()["state"], "submitted")
+        self.assertEqual(self.listed()["paused"], [])
+        self.assertTrue(self.service.process_one())
+        second = self.client.get("/api/jav-browser", params={"code": "ABC-124"}, headers=self.script_headers).json()
+        self.assertEqual(second["state"], "submitted")
+
+    def test_storage_failures_recorded_before_the_split_point_to_the_cloud(self):
+        self.add()
+        self.service.process_one()
+        task = self.downloads.store.get(self.status().json()["task_id"])
+        task.state, task.failure = dl.FAILED, "rejected"
+        task.failure_detail = "提交离线任务失败：api error: code: 190031, message: 云空间不足，请扩容空间或升级VIP"
+        self.downloads.store.save(task)
+        failed = self.status().json()
+        self.assertEqual((failed["failure"], failed["cause"], failed["message"]),
+                         ("storage", "cloud", "网盘空间不足，扩容或清理后重试"))
+
+    def test_results_without_a_download_task_survive_a_full_queue_and_stay_listed_until_dismissed(self):
+        self.service.search.return_value = {"items": []}
+        self.service.ended["since"] = "2026-01-01T00:00:00+00:00"
+        self.add()
+        self.service.process_one()
+        item = {row["code"]: row for row in self.listed()["items"]}["ABC-123"]
+        self.assertEqual((item["state"], item["dismissed"]), ("no_match", False))
+        self.assertTrue(item["ended_key"].startswith("ABC-123@"))
+        # 队列连同已结束的行满了，先腾掉结果已记在别处的行，「未找到资源」留着。
+        self.service.rows["XYZ-001"] = {"state": "owned", "provider": "115", "source_url": ""}
+        with patch("peach.jav_browser.ROWS_LIMIT", 2):
+            self.assertEqual(self.add("ABC-124").json()["state"], "queued")
+        self.assertEqual(set(self.service.rows), {"ABC-123", "ABC-124"})
+        self.assertEqual(self.status().json()["state"], "no_match")
+        response = self.client.post("/api/jav-browser/dismiss", json={"keys": [item["ended_key"]]},
+                                    headers=self.script_headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue({row["code"]: row for row in response.json()["items"]}["ABC-123"]["dismissed"])
+        # 只有排队与搜索中的番号计入添加上限。
+        with patch("peach.jav_browser.ACTIVE_LIMIT", 1):
+            self.assertEqual(self.add("ABC-125").status_code, 400)
 
     def test_ingested_and_cancelled_states_follow_the_download_task(self):
         self.add()
@@ -609,6 +1231,84 @@ class BrowserTests(unittest.TestCase):
         self.downloads.store.save(task)
         self.assertEqual(listed(), {})
 
+    def test_dismiss_all_acknowledges_finished_results_across_polling_and_restart(self):
+        """全部已读确认已完成、失败与无资源结果，后续轮询和重启沿用确认记录。"""
+        def listed():
+            return {item["code"]: item for item in self.client.get(
+                "/api/jav-browser/active", headers=self.script_headers).json()["items"]}
+
+        def dismiss(body):
+            response = self.client.post("/api/jav-browser/dismiss", json=body, headers=self.script_headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            return response
+
+        self.service.ended["since"] = "2026-01-01T00:00:00+00:00"
+        self.add()
+        self.service.process_one()
+        task = self.downloads.store.get(self.status().json()["task_id"])
+        task.state, task.postprocess_state = dl.INGESTED, dl.POSTPROCESS_COMPLETE
+        task.updated_at = task.postprocessed_at = "2026-06-02T00:00:00+00:00"
+        self.downloads.store.save(task)
+        self.service.search.return_value = {"items": []}
+        self.add("ABP-616")
+        self.service.process_one()
+        self.service.rows["ABP-616"]["ended_at"] = "2026-06-01T00:00:00+00:00"
+        self.assertEqual({code: (item["state"], item["dismissed"]) for code, item in listed().items()},
+                         {"ABC-123": ("ingested", False), "ABP-616": ("no_match", False)})
+        dismiss({"all": True})
+        self.assertEqual(listed(), {})
+        self.service._save()
+        restored = JavBrowser(self.service.contract, search=self.service.search)
+        self.assertEqual(restored.active()['items'], [])
+        dismiss({"all": True})
+        self.assertGreater(self.service.ended["since"], "2026-06-02")
+
+    def test_dismiss_all_persists_failures_and_keeps_running_and_new_results_unread(self):
+        """下载、整理与搜索失败统一确认，进行中任务和之后的新结果继续显示。"""
+        self.service.ended['since'] = '2026-01-01T00:00:00+00:00'
+        self.service.search.return_value = {'state': 'unavailable', 'items': [], 'error': '索引器未配置'}
+        self.add('EXM-104')
+        self.service.process_one()
+        finished = '2026-06-01T00:00:00+00:00'
+        tasks = []
+        for index, (state, postprocess) in enumerate(((dl.FAILED, dl.POSTPROCESS_NOT_REQUESTED),
+                                                    (dl.INGESTED, dl.POSTPROCESS_FAILED)), start=1):
+            digest = str(index) * 40
+            tasks.append(self.downloads.store.save(dl.DownloadTask(
+                id=0, info_hash=digest, provider='115', source_uri='magnet:?xt=urn:btih:' + digest,
+                display_name=f'EXM-10{index}', code=f'EXM-10{index}', target='/115/Movies',
+                origin='browser:test', state=state, failure='no_source' if state == dl.FAILED else None,
+                postprocess_state=postprocess, updated_at=finished, finished_at=finished,
+                postprocessed_at=finished if postprocess == dl.POSTPROCESS_FAILED else None)))
+            task = tasks[-1]
+            self.service.rows[task.code] = {'state': 'failed' if state == dl.FAILED else 'ingested',
+                                           'task_id': task.id, 'provider': '115', 'source_url': PAGE}
+        running = self.downloads.store.save(dl.DownloadTask(
+            id=0, info_hash='3' * 40, provider='115', source_uri='magnet:?xt=urn:btih:' + '3' * 40,
+            display_name='EXM-103', code='EXM-103', target='/115/Movies', origin='browser:test',
+            state=dl.REMOTE_RUNNING, updated_at=finished))
+        self.add('EXM-105')
+        acknowledged_at = int(time.time())
+        self.service.rows['EXM-104']['ended_at'] = dl.iso(acknowledged_at)
+        self.service._save()
+        before = {item['code']: item for item in self.service.active()['items']}
+        self.assertTrue(all(not before[code]['dismissed'] for code in ('EXM-101', 'EXM-102', 'EXM-104')))
+        with patch('peach.jav_browser.time.time', return_value=acknowledged_at):
+            response = self.client.post('/api/jav-browser/dismiss', json={'all': True}, headers=self.script_headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual({item['code'] for item in response.json()['items'] if not item.get('dismissed')},
+                         {'EXM-103', 'EXM-105'}, response.json())
+        restored = JavBrowser(self.service.contract, search=self.service.search)
+        self.assertEqual({item['code'] for item in restored.active()['items'] if not item.get('dismissed')},
+                         {'EXM-103', 'EXM-105'})
+        self.assertEqual(self.downloads.store.get(running.id).state, dl.REMOTE_RUNNING)
+        self.assertEqual(restored.rows['EXM-105']['state'], 'queued')
+        # 再次结束的整理使用新的结束键，作为新结果显示。
+        tasks[1].postprocessed_at = tasks[1].updated_at = dl.iso(time.time() + 1)
+        self.downloads.store.save(tasks[1])
+        after = {item['code']: item for item in restored.active()['items']}
+        self.assertFalse(after['EXM-102']['dismissed'])
+
     def test_disable_and_rotation_revoke_tokens(self):
         rotated = self.configure("rotate").json()["token"]
         self.assertEqual(self.status().status_code, 401)
@@ -653,9 +1353,42 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(self.add().json()["state"], "queued")
         self.downloads.channel_catalog.assert_not_called()
         self.service.process_one()
-        self.assertEqual(self.status().json()["state"], "failed")
+        # 渠道读不到时不让番号逐个失败：放回队列、暂停这个渠道，不搜索也不提交。
+        waiting = self.status().json()
+        self.assertEqual((waiting["state"], waiting["paused"]["failure"]), ("queued", "config"))
+        self.assertFalse(self.service.process_one())
         self.service.search.assert_not_called()
         self.remote.submit.assert_not_called()
+
+    def test_paired_userscript_can_queue_and_submit_to_qbittorrent(self):
+        target = "D:/Media/Peach"
+        self.downloads.config = dl.DownloadConfig(
+            qbittorrent_address="http://127.0.0.1:8085",
+            qbittorrent_save_path=target,
+            qbittorrent_media_root=r"R:\Media\Peach",
+        )
+        self.downloads.credentials.save(
+            dl.QBITTORRENT_CREDENTIAL, {"username": "test-only", "password": "test-only"})
+        catalog = Mock(return_value={
+            "providers": [{**self.downloads._provider_state("qbittorrent"), "kind": "local"}],
+            "problems": [],
+        })
+        self.downloads.channel_catalog = catalog
+        paired = self.configure("rotate", provider="qbittorrent")
+        self.assertEqual(paired.status_code, 200, paired.text)
+        self.script_headers["Authorization"] = "Bearer " + paired.json()["token"]
+        catalog.reset_mock()
+
+        added = self.add()
+        self.assertEqual(added.status_code, 200, added.text)
+        self.assertEqual(added.json()["state"], "queued")
+        catalog.assert_not_called()
+        self.remote.submit.assert_not_called()
+
+        self.assertTrue(self.service.process_one())
+        task = self.downloads.store.get(self.status().json()["task_id"])
+        self.assertEqual((task.provider, task.target), ("qbittorrent", target))
+        self.remote.submit.assert_called_once_with(dl.parse_magnet(MAGNET), target)
 
     def test_slow_submission_allows_status_and_retains_inflight_task_when_disabled(self):
         self.add()
@@ -1003,7 +1736,7 @@ class BrowserTests(unittest.TestCase):
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            result = subprocess.run([node, str(PROJECT_ROOT / "frontend/e2e/jav-userscript-contract.mjs"),
+            result = subprocess.run([node, str(PROJECT_ROOT / "frontend/e2e/jav-userscript-contract.ts"),
                                      f"http://127.0.0.1:{server.server_port}",
                                      str(PROJECT_ROOT / "web/integrations/peach-jav.user.js"), chrome],
                                     capture_output=True, text=True, encoding="utf-8", timeout=120)

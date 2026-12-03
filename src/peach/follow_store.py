@@ -14,11 +14,13 @@ import hashlib
 import json
 import re
 import sqlite3
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import follow_evidence, follow_providers
+from .coded_text import Said, columns
 from .follow import FollowSourceError, internal_error, write_immutable
 from .follow_image_dims import positive_dims
 from .follow_sources import (
@@ -51,7 +53,13 @@ def _same_snapshot(raw: Path, fetch: SourceFetch, digest: str) -> bool:
 #: 标签里跟在中点后面的服务名。`LazyProcrastinator · fanbox` 和 rule34video 上的
 #: `lazyprocrastinator` 是同一个人，中点后面那截只说明他在哪个平台连载。
 _LABEL_SERVICE_RE = re.compile(r"\s*[·|]\s*[A-Za-z0-9_\-]+\s*$")
-_AUTHOR_NOISE_RE = re.compile(r"[^0-9a-z一-鿿]+")
+#: 作者键只留数字、拉丁字母和汉字。别名表与来源记下的作者键都按它存，改了就对不上。
+_AUTHOR_NOISE_RE = re.compile(r"[^0-9a-z\u4e00-\u9fff]+")
+#: 上一条剥成空串的名字再按这条算：另留平假名与片假名（含长音 `ー` 和迭代符），
+#: 中点 `・`、单独的浊点之类仍是噪声。
+_AUTHOR_KANA_NOISE_RE = re.compile(r"[^0-9a-z\u4e00-\u9fff\u3041-\u3096\u309d\u309e\u30a1-\u30fa\u30fc-\u30fe]+")
+#: 只由这些符号组成的键不是名字：长音 `ー` 与平假名、片假名的迭代符。
+_AUTHOR_MARKS = "\u30fc\u309d\u309e\u30fd\u30fe"
 _F95_TITLE_SUFFIX_RE = re.compile(r"\s+collections?\s*$", re.IGNORECASE)
 
 #: F95 线程标题里的每一个方括号段。站点的标题约定是
@@ -228,19 +236,30 @@ _ENRICHED_PREDICATES = {
 def normalized_author_name(value: str, *, provider: str = "") -> str:
     """作者别名表的身份键。
 
-    去掉「· 服务名」后缀，再去掉大小写、空格、连字符这些不影响身份的噪声。
-    归一化只做到这一步，不做模糊匹配：把两个碰巧相似的名字并成一个人，比让用户
-    自己看到两行严重得多。
+    去掉「· 服务名」后缀，再去掉大小写、空格、连字符这些不影响身份的噪声，只留数字、
+    拉丁字母和汉字。这样剥成空串的名字（只含假名，或全角字母）再按 NFKC 规整一次，
+    连同平假名、片假名一起逐字保留，平假名和片假名不互折。归一化只做到这一步，不做
+    模糊匹配：把两个碰巧相似的名字并成一个人，比让用户自己看到两行严重得多。
 
-    这是**别名表的主键定义**，不是展示逻辑，所以它和别名读写放在同一层。
+    这是**别名表的主键定义**，不是展示逻辑，所以它和别名读写放在同一层。已存的别名键
+    和来源作者键都按第一步算，所以第一步算得出键的名字（包括假名混写）键一律不变。
     """
-    stripped = _LABEL_SERVICE_RE.sub("", str(value or "").strip())
+    key = _author_key(str(value or ""), provider, _AUTHOR_NOISE_RE)
+    if key:
+        return key
+    key = _author_key(unicodedata.normalize("NFKC", str(value or "")), provider,
+                      _AUTHOR_KANA_NOISE_RE)
+    return key if key.strip(_AUTHOR_MARKS) else ""
+
+
+def _author_key(value: str, provider: str, noise: re.Pattern) -> str:
+    stripped = _LABEL_SERVICE_RE.sub("", value.strip())
     if provider == "f95zone":
         # F95 的线程标题说的是一个容器而不是另一个作者：真实数据是
         # `Lazy Procrastinator Collection`，而每一条作者来源都是
         # `LazyProcrastinator`，留着这个通用后缀会凭空多出一个分组。
         stripped = f95_author_name(stripped) or stripped
-    return _AUTHOR_NOISE_RE.sub("", stripped.casefold())
+    return noise.sub("", stripped.casefold())
 
 
 def author_display_text(value: str, *, provider: str = "") -> str:
@@ -442,7 +461,8 @@ class FollowStore:
         if fetch.not_modified:
             connection.execute(
                 "UPDATE follow_source SET last_checked_at=?, last_status='not_modified',"
-                " last_error=NULL, updated_at=? WHERE id=?", (stamp, stamp, source_id))
+                " last_error=NULL, last_error_code=NULL, last_error_params=NULL, updated_at=?"
+                " WHERE id=?", (stamp, stamp, source_id))
             return RecordOutcome(source_id, not_modified=True)
 
         evidence, evidence_error, fresh = (self._persist_evidence(fetch, moment) if complete
@@ -522,12 +542,13 @@ class FollowStore:
             # 站点回 304，新的更新从此再也进不来。只推进游标。
             connection.execute(
                 "UPDATE follow_source SET backfill_page=max(backfill_page,?),"
-                " last_checked_at=?, last_status='ok', last_error=NULL, updated_at=?"
-                " WHERE id=?", (page, stamp, stamp, source_id))
+                " last_checked_at=?, last_status='ok', last_error=NULL, last_error_code=NULL,"
+                " last_error_params=NULL, updated_at=? WHERE id=?", (page, stamp, stamp, source_id))
         else:
             connection.execute(
                 "UPDATE follow_source SET etag=?, last_modified=?, last_checked_at=?,"
-                " last_status='ok', last_error=NULL, updated_at=? WHERE id=?",
+                " last_status='ok', last_error=NULL, last_error_code=NULL, last_error_params=NULL,"
+                " updated_at=? WHERE id=?",
                 (fetch.etag, fetch.last_modified, stamp, stamp, source_id))
         return RecordOutcome(source_id, len(fetch.candidates), added, updated,
                              evidence_path=evidence, evidence_error=evidence_error)
@@ -682,10 +703,12 @@ class FollowStore:
 
     def record_error(self, source_id: int, message: str,
                      moment: datetime | None = None, *, status: str = "error") -> None:
+        """记下这次失败；`message` 是 `Said` 时旁边一并存下 code 与参数，界面按当前语言显示。"""
         stamp = _now_text(moment)
         self._connect().execute(
             "UPDATE follow_source SET last_checked_at=?, last_status=?, last_error=?,"
-            " updated_at=? WHERE id=?", (stamp, status, message[:500], stamp, source_id))
+            " last_error_code=?, last_error_params=?, updated_at=? WHERE id=?",
+            (stamp, status, message[:500], *columns(message), stamp, source_id))
 
     def record_history_end(self, source_id: int,
                            moment: datetime | None = None) -> None:
@@ -693,7 +716,8 @@ class FollowStore:
         stamp = _now_text(moment)
         self._connect().execute(
             "UPDATE follow_source SET last_checked_at=?, last_status='not_modified',"
-            " last_error=NULL, updated_at=? WHERE id=?", (stamp, stamp, source_id))
+            " last_error=NULL, last_error_code=NULL, last_error_params=NULL, updated_at=?"
+            " WHERE id=?", (stamp, stamp, source_id))
 
     def _persist_evidence(self, fetch: SourceFetch,
                           moment: datetime | None) -> tuple[str | None, str | None, bool]:
@@ -733,7 +757,9 @@ class FollowStore:
             write_immutable(path, fetch.raw_body)
             write_immutable(path.with_suffix(".json"), sidecar)
         except OSError as error:
-            return None, f"证据未取得（{self.sources_root} 不可写：{error.strerror or error}）", False
+            # 参数要能写进任务状态与检查点（JSON）：路径与异常都转成文字。
+            return None, Said("labels.followStore.evidenceUnwritable", path=str(self.sources_root),
+                              error=error.strerror or str(error)), False
         return str(path.relative_to(self.sources_root.parent)), None, True
 
     def _evidence_directory(self, fetch: SourceFetch) -> Path:

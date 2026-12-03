@@ -190,7 +190,7 @@ class AskUntilValidTests(_Case):
             from peach import cli
             self.assertEqual(cli._local(caught.exception), 'No valid answer for "Port" after 3 attempts.')
             self.assertEqual(caught.exception.message, "「Port」连续 3 次没有拿到有效值。")
-            self.assertIn("these 2 folders", onboarding.scan_question(["a", "b"]).prompt)
+            self.assertIn("these 2 directories", onboarding.scan_question(["a", "b"]).prompt)
 
 
 class ConfigureTests(_Case):
@@ -296,7 +296,7 @@ class InterviewTests(_Case):
             port=8900, mdns_name="peach-two"))
         # 媒体目录问完一个就问「再加一个」，回车结束；追加的目录和第一个走同一套校验。
         self.assertEqual([prompt for prompt, _ in ask.seen], [
-            "数据目录（Peach 数据库、缓存和设置文件都放在这里）",
+            "数据目录（存放 Peach 数据库、缓存和设置文件）",
             "媒体目录（必须已经存在，可以在外置硬盘上）",
             "再加一个媒体目录（不加就直接回车）",
             "再加一个媒体目录（不加就直接回车）",
@@ -511,6 +511,28 @@ class SetupJsonContractTests(_SetupHttpCase):
             response = self._send('POST', self.SUBMIT, json=self._body(scan_now=False))
             self.assertEqual(response.status_code, 200, response.text)
 
+    def test_lan_source_setup_on_any_system_checks_openssl_before_saving(self):
+        """#395：源码部署对局域网监听时完成页去 HTTPS 入口，缺 OpenSSL 先报出来，不再回到设置页打转。"""
+        with mock.patch.object(distribution, 'standalone', return_value=False), \
+                mock.patch.object(distribution, 'docker', return_value=False), \
+                mock.patch.object(onboarding.certs, 'require_openssl',
+                                  side_effect=UserRuntimeError('errors.certs.opensslMissing')) as require:
+            response = self._send('POST', self.SUBMIT, json=self._body(scan_now=False, host="2"))
+            self.assertEqual(response.status_code, 400, response.text)
+            self.assertIn('OpenSSL', response.json()['errors']['data_root'])
+            self.assertFalse((self.data_root / 'config.toml').exists())
+            require.assert_called_once_with()
+
+    @unittest.skipIf(NATIVE_WINDOWS, 'Windows 源码首设一律需要 TLS')
+    def test_loopback_source_setup_off_windows_does_not_need_openssl(self):
+        with mock.patch.object(distribution, 'standalone', return_value=False), \
+                mock.patch.object(distribution, 'docker', return_value=False), \
+                mock.patch.object(onboarding.certs, 'require_openssl',
+                                  side_effect=UserRuntimeError('errors.certs.opensslMissing')) as require:
+            response = self._send('POST', self.SUBMIT, json=self._body(scan_now=False))
+        self.assertEqual(response.status_code, 200, response.text)
+        require.assert_not_called()
+
     def _rows(self, *paths, location="local"):
         return [{"path": str(path), "location": location,
                  "root": "" if NATIVE_WINDOWS else "R:\\media" + (str(index + 1) if index else "")}
@@ -551,6 +573,30 @@ class SetupJsonContractTests(_SetupHttpCase):
             self.assertEqual(response.status_code, 400)
             self.assertFalse((self.data_root / "config.toml").exists())
 
+    def test_setup_saves_current_library_sharing_consent_in_the_selected_data_root(self):
+        from peach import library_sharing
+        scope = self._send("GET", self.QUESTIONS).json()["library_sharing"]
+        self.assertEqual(scope["field_codes"], list(library_sharing.FIELD_CODES))
+        selected = self.root / "selected-data"
+        choice = {"consent": True, "consent_schema": scope["consent_schema"]}
+        self._submit(data_root=str(selected), library_sharing=choice, scan_now=False)
+        config = settings_file.load_config(environ={"PEACH_DATA_ROOT": str(selected)})
+        self.assertEqual(library_sharing.consent_state(config), "enabled")
+        self.assertEqual(library_sharing.consent_state(self.config), "not-selected")
+
+    def test_setup_rejects_missing_or_stale_library_sharing_consent(self):
+        from peach import library_sharing
+        version = library_sharing.CONSENT_SCHEMA
+        for choice in (False, {"consent_schema": version},
+                       {"consent": True, "consent_schema": version - 1}):
+            with self.subTest(choice=choice):
+                response = self._send("POST", self.SUBMIT, json=self._body(library_sharing=choice))
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("library_sharing", response.json()["errors"])
+                self.assertFalse((self.data_root / "config.toml").exists())
+        self._submit(scan_now=False)
+        self.assertEqual(library_sharing.consent_state(self.config), "not-selected")
+
     def test_proxy_questions_expose_status_without_credentials_and_detect_docker(self):
         from peach import peach_proxy
         peach_proxy.save(self.config.directory("secrets"), {
@@ -558,7 +604,7 @@ class SetupJsonContractTests(_SetupHttpCase):
         with mock.patch.dict(os.environ, {"PEACH_DISTRIBUTION": "docker"}):
             response = self._send("GET", self.QUESTIONS)
         self.assertEqual(response.json()["peach_proxy"], {
-            "mode": "proxy", "proxy_saved": True, "needs_selection": False})
+            "mode": "proxy", "proxy_saved": True, "website_mode": "environment", "needs_selection": False})
         self.assertTrue(response.json()["docker"])
         self.assertNotIn("private-password", response.text)
         with mock.patch.dict(os.environ, {"PEACH_DISTRIBUTION": "source"}):
@@ -638,13 +684,15 @@ class SetupJsonContractTests(_SetupHttpCase):
                 self.assertEqual(self._get(path).status_code, 200)
 
     def test_the_setup_edit_preview_uses_the_shared_source_editor(self):
-        plain = self._get("/").text
-        editable = self._get("/?edit").text
+        local = {"Host": "127.0.0.1"}
+        plain = self._get("/", headers=local).text
+        editable = self._get("/?edit", headers=local).text
         self.assertNotIn('data-peach-copy-mode="source"', plain)
+        self.assertNotIn('data-peach-copy-mode="source"', self._get("/?edit").text)
         self.assertIn('data-peach-copy-mode="source"', editable)
         for path in ("/dev/copy-editor.js", "/dev/copy-editor-core.js"):
             self.assertIn(path, editable)
-            self.assertEqual(self._get(path).status_code, 200)
+            self.assertEqual(self._get(path, headers=local).status_code, 200)
 
     def test_invalid_values_are_reported_without_creating_anything(self):
         missing = self.root / "nope"
@@ -666,6 +714,27 @@ class SetupJsonContractTests(_SetupHttpCase):
         self.assertTrue(loaded.present)
         self.assertEqual((loaded.server.host, loaded.server.port), ("127.0.0.1", 8900))
         self.assertFalse(loaded.replication.enabled)
+
+    def _synced_settings(self, data_root):
+        from peach import web_settings
+        from peach.repository import LedgerDatabase
+        return web_settings.q_settings(LedgerDatabase(data_root / "database" / "ledger.db"))
+
+    def test_first_step_language_is_saved_into_the_new_ledger(self):
+        self._submit(scan_now=False, interface_language="en")
+        self.assertEqual(self._synced_settings(self.data_root)["interfaceLanguage"], "en")
+
+    def test_first_step_language_leaves_an_existing_ledger_alone(self):
+        from peach import web_settings
+        from peach.repository import LedgerDatabase
+        tree = onboarding.create_data_tree(onboarding.resolve_config(str(self.data_root))[0])
+        web_settings.w_settings(LedgerDatabase(tree.database), {"interfaceLanguage": "zh-CN"})
+        self._submit(scan_now=False, interface_language="en")
+        self.assertEqual(self._synced_settings(self.data_root)["interfaceLanguage"], "zh-CN")
+
+    def test_an_unknown_language_is_a_field_error_before_anything_is_written(self):
+        self.assertEqual(set(self._errors(self._body(interface_language="fr"))), {"interface_language"})
+        self.assertFalse(self.data_root.exists())
 
     def test_a_custom_data_root_is_loaded_by_the_tray_and_a_fresh_launch(self):
         import json
@@ -746,7 +815,8 @@ class SetupJsonContractTests(_SetupHttpCase):
                      access_confirm="should-not-be-used")
         self.assertEqual(access.load(self.data_root / "secrets" / "access.json")["mode"], "open")
 
-    def test_the_setup_service_opens_the_folder_dialog_for_each_row(self):
+    @mock.patch('peach.nas_directories.available', return_value=True)
+    def test_the_setup_service_opens_the_folder_dialog_for_each_row(self, _available):
         with mock.patch("peach.folder_picker.pick_folder", return_value=str(self.media)) as picker:
             response = self._send("POST", "/api/pick-folder", json={"initial": "E:/old"})
         self.assertEqual(response.status_code, 200, response.text)
@@ -881,10 +951,22 @@ class SetupJsonContractTests(_SetupHttpCase):
         self.assertEqual(mdns["prefix"], "http://")
         self.assertIn("http://peach.local:8900", mdns["help"][0])
 
+    def test_the_firewall_help_only_appears_for_windows_standalone_setup(self):
+        from types import SimpleNamespace
+        from peach.routes_pages import _question_view
+
+        question = SimpleNamespace(key="mdns_name")
+        with mock.patch.object(distribution, "standalone", return_value=True):
+            windows = _question_view(question, windows=True)
+            macos = _question_view(question, windows=False)
+        self.assertEqual(windows["help"], "pages.setup.question.mdnsName.standaloneWindowsHelp")
+        self.assertEqual(macos["help"], "pages.setup.question.mdnsName.standaloneHelp")
+
     def test_the_questions_are_guarded_like_the_submission_but_ignore_the_origin(self):
         cases = (
             ("已配置", {"configured": True}, 404, "not found"),
             ("非回环调用方", {"client": ("198.51.100.7", 51000)}, 403, "setup is loopback-only"),
+            ("局域网 IPv6 调用方", {"client": ("fd00::7", 51000)}, 403, "setup is loopback-only"),
         )
         for name, kwargs, status, message in cases:
             with self.subTest(name):
@@ -894,6 +976,9 @@ class SetupJsonContractTests(_SetupHttpCase):
         with self.subTest("独立包的非回环主机名"), mock.patch.object(distribution, "standalone", return_value=True):
             response = self._send("GET", self.QUESTIONS, base_url="http://peach.local:8900")
             self.assertEqual((response.status_code, response.json()), (403, {"error": "请使用本机地址打开设置", "message_code": "api.pages.openSetupLocally", "message_params": {}}))
+        with self.subTest("IPv6 回环调用方"):
+            response = self._send("GET", self.QUESTIONS, client=("::1", 51000))
+            self.assertEqual(response.status_code, 200)
         with self.subTest("读题不看 Origin"):
             response = self._send("GET", self.QUESTIONS, headers={"Origin": "http://elsewhere.example"})
             self.assertEqual(response.status_code, 200)
@@ -902,6 +987,7 @@ class SetupJsonContractTests(_SetupHttpCase):
         cases = (
             ("已配置", {"configured": True}, 404, {"error": "not found"}),
             ("非回环调用方", {"client": ("198.51.100.7", 51000)}, 403, {"error": "setup is loopback-only"}),
+            ("局域网 IPv6 调用方", {"client": ("fd00::7", 51000)}, 403, {"error": "setup is loopback-only"}),
             ("别的页面发来", {"headers": {"Origin": "http://elsewhere.example"}}, 403,
              {"error": "请从 Peach 设置页提交", "message_code": "api.pages.submitFromSetup", "message_params": {}}),
         )
@@ -1401,7 +1487,7 @@ class StandaloneConfigurationTests(_Case):
             duplicate = codes["media_dirs"][1]
             self.assertEqual((duplicate["code"], list(duplicate["params"])), ("errors.onboarding.mediaDirDuplicate", ["other"]))
             self.assertEqual(interface_text.text(f"server:{duplicate['code']}", duplicate["params"], "en"),
-                             f"Duplicates {duplicate['params']['other']} above")
+                             f"Duplicates {duplicate['params']['other']}")
             self.assertEqual(codes["port"], {"code": "errors.onboarding.portInvalid", "params": {}})
         self.assertEqual(before, self.config.path.read_bytes())
 
@@ -1502,7 +1588,8 @@ class StandaloneConfigurationTests(_Case):
             self.assertEqual(api.status_code, 401)
             self.assertEqual(api.headers["content-type"], "application/json")
 
-    def test_the_folder_dialog_is_opened_by_this_machine_for_loopback_callers_only(self):
+    @mock.patch('peach.nas_directories.available', return_value=True)
+    def test_the_folder_dialog_is_opened_by_this_machine_for_loopback_callers_only(self, _available):
         """对话框弹在运行 Peach 的电脑上；局域网、跨站与没登录的请求都不能让它弹。"""
         from peach import folder_picker
         headers = {"X-Token": "test-token"}
@@ -1529,6 +1616,41 @@ class StandaloneConfigurationTests(_Case):
         with mock.patch("peach.folder_picker.pick_folder", side_effect=busy):
             with self.client() as client:
                 self.assertEqual(client.post("/api/pick-folder", headers=headers, json={}).status_code, 409)
+
+    def test_headless_picker_browses_media_and_keeps_auth_origin_and_path_boundaries(self):
+        child = self.media / '子目录'
+        child.mkdir()
+        headers = {'X-Token': 'test-token'}
+        with mock.patch.dict(os.environ, {'PEACH_HEADLESS_MANAGED': '1'}), self.client() as client, \
+                mock.patch('peach.folder_picker.pick_folder', side_effect=AssertionError('不弹系统窗口')):
+            listed = client.post('/api/pick-folder', headers=headers, json={'initial': str(self.media)})
+            self.assertEqual(listed.status_code, 200, listed.text)
+            self.assertEqual(listed.json()['mode'], 'server')
+            self.assertIn(str(child), [entry['path'] for entry in listed.json()['directories']])
+            self.assertEqual(client.post('/api/pick-folder', json={}).status_code, 401)
+            self.assertEqual(client.post('/api/pick-folder', headers={**headers, 'Origin': 'https://example.org'}, json={}).status_code, 403)
+            self.assertEqual(client.post('/api/pick-folder', headers=headers,
+                json={'initial': str(self.media.parent)}).status_code, 400)
+
+    def test_headless_data_picker_is_separate_from_media_browsing(self):
+        headers = {'X-Token': 'test-token'}
+        with mock.patch.dict(os.environ, {'PEACH_HEADLESS_MANAGED': '1', 'PEACH_DISTRIBUTION': 'source'}), self.client() as client:
+            response = client.post('/api/pick-folder', headers=headers,
+                json={'initial': str(self.config.data_root), 'purpose': 'data', 'start': True})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()['mode'], 'manual')
+            self.assertEqual(response.json()['path'], str(self.config.data_root))
+            self.assertTrue(response.json()['editable'])
+            started = client.post('/api/pick-folder', headers=headers,
+                json={'initial': '/missing/old-path', 'purpose': 'media', 'start': True})
+            self.assertEqual(started.status_code, 200, started.text)
+            self.assertIsNone(started.json()['path'])
+            self.assertEqual(client.post('/api/pick-folder', headers=headers,
+                json={'purpose': ['invalid']}).status_code, 400)
+        with mock.patch.dict(os.environ, {'PEACH_HEADLESS_MANAGED': '1', 'PEACH_DISTRIBUTION': 'docker'}), self.client() as client:
+            response = client.post('/api/pick-folder', headers=headers,
+                json={'initial': '/data', 'purpose': 'data'})
+            self.assertFalse(response.json()['editable'])
 
     def test_standalone_tray_uses_its_own_binary_and_configured_loopback_port(self):
         import sys

@@ -12,7 +12,7 @@ r"""人脸检出：OpenCV 的 YuNet，取代已经跑不起来的 Haar 级联。
 `cv2.CascadeClassifier` 不存在，`cv2/data/` 只剩 `__init__.py`。两个取景脚本因此
 直接抛 `AttributeError`，954 张封面一个 sidecar 都没有，「人脸取景」从来没生效过。
 
-换的第二个原因是召回。`docs/REUSE.md` 记过一次实测：512 张头像 Haar 检出 313；
+换的第二个原因是召回。一次实测里 512 张头像 Haar 检出 313；
 封面脚本自己的注释也写着 46 张检出 24。也就是漏掉三分之一以上，还得靠额外规则
 丢掉假阳性（`278GYAN-017` 检到画面最左的剧照拼贴，`KAVR-428` 一张图检出 7 个框）。
 YuNet 给的是框 + 5 个关键点 + 置信度，可以按分数卡，不必靠位置猜。
@@ -45,8 +45,8 @@ ZOO_MEDIA = f"https://media.githubusercontent.com/media/opencv/opencv_zoo/{ZOO_C
 #: opencv_zoo 的 YuNet 定版模型。
 MODEL_URL = ZOO_MEDIA + "face_detection_yunet/face_detection_yunet_2023mar.onnx"
 MODEL_SHA256 = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
-#: 报错里这个模型的名字；任务中心按它认是哪一个模型。
-MODEL_LABEL = "人脸模型"
+#: 回报给 `observer` 的模型标识；任务中心按它认是哪一个模型。
+MODEL_LABEL = "face-detection"
 MODEL_PATH = TOOLS_DIR / "yunet" / "face_detection_yunet_2023mar.onnx"
 
 #: 随包模型目录的环境变量。Docker 镜像经它指到镜像里那份；桌面包不设，读程序目录。
@@ -148,6 +148,15 @@ def decode(payload: bytes):
     if image is None or not image.size:
         return None
     return image
+
+
+def read_image(path: Path | str):
+    """读取图片为 BGR 数组；支持中文路径，文件不可读或解码失败时返回 None。"""
+    try:
+        payload = Path(path).read_bytes()
+    except OSError:
+        return None
+    return decode(payload)
 
 
 def shows_a_face(payload: bytes, detector: "FaceDetector") -> Face | None:

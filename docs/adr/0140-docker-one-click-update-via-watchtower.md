@@ -10,13 +10,13 @@
 
 容器换不掉自己：拉镜像、停旧容器、按原配置建新容器，都要 Docker Engine 的 API。容器里的 Peach 要么自己拿到这套 API，要么请一个拿着它的旁挂容器代办。
 
-开工前要查清的一点：`docs/DOCKER.md` 写着「Docker 启动入口不会自动迁移已有数据库」。这句已经过期。`peach.server.initialize()` 自 ADR-0126 起，已配置的写入端在起服务前运行 `peach migrate upgrade --yes`：有待执行迁移时先把账本备份成同目录的 `ledger.pre-migrate-<时间>.db`，再逐个迁移，每个迁移在自己的事务里提交；失败时进程以非零退出，服务不启动。手动两步更新和一键更新走的是同一个启动入口，一键更新不需要另设迁移入口。
+开工前要查清的一点：`docs/deploy/DOCKER.md` 写着「Docker 启动入口不会自动迁移已有数据库」。这句已经过期。`peach.server.initialize()` 自 ADR-0126 起，已配置的写入端在起服务前运行 `peach migrate upgrade --yes`：有待执行迁移时先把账本备份成同目录的 `ledger.pre-migrate-<时间>.db`，再逐个迁移，每个迁移在自己的事务里提交；失败时进程以非零退出，服务不启动。手动两步更新和一键更新走的是同一个启动入口，一键更新不需要另设迁移入口。
 
 ## 候选
 
 | 路线 | 做法 | 结论 |
 | --- | --- | --- |
-| 可选 Watchtower 旁挂 | `compose.yaml` 的 `watchtower` profile 起 [`nickfedor/watchtower:1.23.2`](https://github.com/nicholas-fedor/watchtower)（Apache-2.0，原 `containrrr/watchtower` 已于 2025-12 归档）；Peach 调它的 HTTP API | 采纳 |
+| 可选 Watchtower 旁挂 | `compose.yaml` 的 `watchtower` profile 起 [`nickfedor/watchtower:1.24.0`](https://github.com/nicholas-fedor/watchtower)（Apache-2.0，原 `containrrr/watchtower` 已于 2025-12 归档）；Peach 调它的 HTTP API | 采纳 |
 | Peach 容器挂 `/var/run/docker.sock` | Peach 自己调 Docker API 拉镜像、重建自己 | 拒绝 |
 | 自写更新旁挂 | 写一个小容器专做拉取与重建 | 拒绝，与 Watchtower 重复，还要自己维护容器重建的全部细节 |
 
@@ -59,8 +59,8 @@ Watchtower 只在启动时读令牌。宿主机重启后两个容器同时拉起
 
 ## 后果
 
-- 启用一键更新要多跑一个拿着 Docker socket 的容器。默认 compose 不起它，`docs/DOCKER.md` 写清启用步骤与这项风险。没启用的部署只多一个装着令牌文件的小卷。
+- 启用一键更新要多跑一个拿着 Docker socket 的容器。默认 compose 不起它，`docs/deploy/DOCKER.md` 写清启用步骤与这项风险。没启用的部署只多一个装着令牌文件的小卷。
 - 迁移失败沿用启动入口的已知边界：迁移进程限时 180 秒，超时或失败时容器退出，`restart: unless-stopped` 会反复重启，每次重启都会再备份一份账本。回滚旧版镜像前必须先用迁移前的备份替换账本，旧版本拒绝写入它不认识的结构。这两点写进文档，本 ADR 不改启动入口。
 - Watchtower 不做健康检查回退。新容器起不来时，用户在宿主机上看 `docker compose logs`，按文档回滚。
 - 只核对 `linux/amd64` 单架构镜像的摘要；以后发布多架构 index 时，两个标签仍指向同一个 index，判据不变。
-- 2026-11-04 起的实测范围与结果记在 `docs/DOCKER.md`「更新与范围」。
+- 2026-11-04 起的实测范围与结果记在 `docs/deploy/DOCKER.md`「更新与范围」。

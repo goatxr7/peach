@@ -23,7 +23,8 @@ import httpx
 from bs4 import BeautifulSoup
 
 from .fanbox import FanboxContentError, normalize_fanbox_post
-from . import follow_providers
+from . import follow_providers, interface_text
+from .coded_text import Said
 from .follow import (
     DEFAULT_MAX_BYTES, FollowHistoryEnd, FollowSourceError, FollowSourceRateLimited,
     plain_text, stable_id,
@@ -68,6 +69,17 @@ _IMAGE_URL_RE = re.compile(
     r"\.(?:avif|bmp|gif|jpe?g|png|webp)(?:$|[?#])", re.IGNORECASE)
 
 
+def _status_text_pattern() -> re.Pattern[str]:
+    """`<provider> 返回 HTTP <status>` 那句（按 zh-CN 渲染、已落盘的旧错误文本）的正则，由资源模板反推。"""
+    template = interface_text.template("server:errors.followSources.httpStatus")
+    head, _, rest = template.partition("{{provider}}")
+    middle, _, tail = rest.partition("{{status}}")
+    return re.compile(re.escape(head) + ".+" + re.escape(middle) + r"(\d{3})" + re.escape(tail), re.IGNORECASE)
+
+
+_HTTP_STATUS_TEXT = _status_text_pattern()
+
+
 def resource_links(text: str | None) -> list[str]:
     """文本里指向网盘 / 文件站的链接。
 
@@ -97,6 +109,38 @@ def f95_discussion_image(value: object) -> bool:
     return (parsed.hostname == "attachments.f95zone.to"
             and urllib.parse.unquote(parsed.path.rsplit("/", 1)[-1])
             in _F95_DISCUSSION_ATTACHMENTS)
+
+
+def simpcity_image_media_items(metadata: Mapping[str, object]) -> list[dict[str, object]]:
+    """SimpCity 一层楼里的几张正文图投影成媒体清单，详情页按清单轮播。
+
+    采集时原图地址已经记在 `extra.images`（最多 40 张，按正文顺序），这里不再取页。只有一张图的
+    楼层不投影：条目自己的 `media_url` 就是那一张，照旧按单图显示。图在第三方图床上，按来源的
+    公网图床放行规则经 `/follow-stream` 代理，不带凭据。"""
+    images = metadata.get("images")
+    if not isinstance(images, list):
+        return []
+    urls = [url for value in images if (url := str(value or "")).startswith("https://")]
+    if len(urls) < 2:
+        return []
+    result: list[dict[str, object]] = []
+    for index, url in enumerate(urls):
+        try:
+            name = urllib.parse.unquote(urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1])
+        except ValueError:
+            continue
+        result.append({"id": f"simpcity-image-{index + 1}", "name": name or f"image-{index + 1}",
+                       "media_kind": "image", "url": url, "thumb_url": url, "resource_provider": "simpcity"})
+    return result
+
+
+def fallback_media_items(provider: str, metadata: Mapping[str, object]) -> list[dict[str, object]]:
+    """条目没有存 `media_items` 时，按来源从已存字段推出的媒体清单：F95 的附件图、SimpCity 楼层图。"""
+    if provider == "f95zone":
+        return f95_attachment_media_items(metadata)
+    if provider == "simpcity":
+        return simpcity_image_media_items(metadata)
+    return []
 
 
 def f95_attachment_media_items(metadata: Mapping[str, object]) -> list[dict[str, object]]:
@@ -387,7 +431,7 @@ class ParsedSource:
 
     @property
     def evidence(self) -> str:
-        return "链接直接指明"
+        return Said("labels.followSources.linkEvidence")
 
 
 #: 站点主机 → 来源键。粘进来的链接靠它认出属于哪个站，不再是一串 if/elif。
@@ -744,8 +788,7 @@ class _BaseConnector:
         声明的 `HISTORY_END_STATUSES`——放在 Web 层照站点名硬编码中文串比较的话，
         新增来源时没人会想到还要改那一处。
         """
-        matched = re.fullmatch(r".+ 返回 HTTP (\d{3})",
-                               str(message or "").strip(), re.IGNORECASE)
+        matched = _HTTP_STATUS_TEXT.fullmatch(str(message or "").strip())
         return bool(matched) and int(matched.group(1)) in cls.HISTORY_END_STATUSES
 
     def probe(self, url: str, *, headers: Mapping[str, str] | None = None) -> HttpResponse:
@@ -776,7 +819,7 @@ class _BaseConnector:
 
 
 class IwaraConnector(_BaseConnector):
-    """Iwara 作者视频列表及播放格式；协议依据见 docs/REUSE.md。"""
+    """Iwara 作者视频列表及播放格式；协议依据见 THIRD_PARTY_NOTICES.md 的 yt-dlp、gallery-dl 两行。"""
 
     provider = "iwara"
     API_ROOT = "https://apiq.iwara.tv"
@@ -786,6 +829,7 @@ class IwaraConnector(_BaseConnector):
 
     def __init__(self, **kwargs):
         if kwargs.get("transport") is None:
+            # Iwara 的 API 对普通 HTTP 客户端回 403，换成 Chrome 指纹的传输才取得到资料与视频列表。
             kwargs["transport"] = CurlCffiTransport(impersonate="chrome")
         super().__init__(**kwargs)
 
@@ -880,7 +924,7 @@ class IwaraConnector(_BaseConnector):
         url = f"https://www.iwara.tv/video/{video_id}"
         extra = {"media_kind": "video", **self._tag_metadata(row.get("tags"))}
         if row.get("embedUrl"):
-            extra["media_error"] = "Iwara 此条目使用外部播放器，请打开来源页面观看"
+            extra["media_error"] = Said("labels.followSources.iwaraExternalPlayer")
         return FollowCandidate(
             provider=self.provider, external_id=video_id,
             title=plain_text(str(row.get("title") or "")) or video_id,
@@ -937,7 +981,7 @@ class IwaraConnector(_BaseConnector):
         expires = urllib.parse.parse_qs(parsed.query).get("expires", [""])[0]
         if not expires.isdecimal():
             raise FollowSourceError("errors.followSources.iwaraFileNoExpiry")
-        # yt-dlp IwaraIE 的公开文件接口签名，固定 revision 见 docs/REUSE.md。
+        # yt-dlp IwaraIE 的公开文件接口签名（Unlicense，revision 9b58cb33d0cd3e823c8d8732f6adce8faa1f37e3）。
         key = "_".join((parsed.path.rstrip("/").rsplit("/", 1)[-1], expires,
                         "mSvL05GfEmeEmsEYfGCnVpEjYgTJraJN"))
         response = self._get(file_url, connector_headers=False,
@@ -1864,6 +1908,7 @@ class Rule34XxxConnector(_BaseConnector):
         term = (prefix or "").strip()
         if not term:
             return ()
+        # 补全只走 `api.` 子域：同一路径挂在主域名下会被 Cloudflare 拦成 403。
         url = ("https://api.rule34.xxx/autocomplete.php?"
                + urllib.parse.urlencode({"q": term}))
         response = self._get(url, headers={"Accept": "application/json"})
@@ -2115,7 +2160,7 @@ class Rule34PahealConnector(_BaseConnector):
         return FollowCandidate(
             provider=self.provider,
             external_id=post_id,
-            title=self._tag_label(tags, tag) or f"Paheal 帖子 {post_id}",
+            title=self._tag_label(tags, tag) or Said("labels.followSources.postTitle", site="Paheal", post=post_id),
             url=urllib.parse.urljoin(
                 "https://rule34.paheal.net",
                 str(link.get("href") if link else f"/post/view/{post_id}")),
@@ -2427,7 +2472,7 @@ class F95ZoneConnector(_BaseConnector):
         slug = path.split("/threads/", 1)[1].rsplit(".", 1)[0] if "." in path else ""
         return ParsedSource("f95zone", thread,
                             f"https://f95zone.to/threads/{thread}/",
-                            _slug_label(slug) or f"线程 {thread}")
+                            _slug_label(slug) or Said("labels.followDiscovery.threadTitle", thread=thread))
 
     def fetch(self, ref: str, *, etag: str | None = None,
               last_modified: str | None = None, page: int = 0) -> SourceFetch:
@@ -2781,7 +2826,8 @@ class FanboxConnector(_BaseConnector):
         return FollowCandidate(
             provider=self.provider,
             external_id=post_id,
-            title=plain_text(str(post.get("title") or "")) or f"FANBOX 帖子 {post_id}",
+            title=plain_text(str(post.get("title") or "")) or Said("labels.followSources.postTitle", site="FANBOX",
+                                                                   post=post_id),
             url=f"https://{creator}.fanbox.cc/posts/{post_id}",
             thumb_url=str(cover.get("url")) if cover.get("url") else None,
             published_at=_iso_from_text(post.get("publishedDatetime")),
@@ -2943,7 +2989,7 @@ class SubscribeStarConnector(_BaseConnector):
             candidates.append(FollowCandidate(
                 provider=self.provider,
                 external_id=post_id,
-                title=title or f"SubscribeStar 帖子 {post_id}",
+                title=title or Said("labels.followSources.postTitle", site="SubscribeStar", post=post_id),
                 url=f"https://{host}/posts/{post_id}",
                 thumb_url=_visible_post_image(post.select_one(".post-uploads")),
                 published_at=published,
@@ -3043,7 +3089,7 @@ class PatreonConnector(_BaseConnector):
             candidates.append(FollowCandidate(
                 provider=self.provider,
                 external_id=post_id,
-                title=title or f"Patreon 帖子 {post_id}",
+                title=title or Said("labels.followSources.postTitle", site="Patreon", post=post_id),
                 url=urllib.parse.urljoin("https://www.patreon.com", href),
                 thumb_url=_visible_post_image(node),
                 published_at=_iso_from_relative(relative.group(0)) if relative else None,
@@ -3091,11 +3137,13 @@ class SimpCityConnector(_BaseConnector):
         slug = segment.rsplit(".", 1)[0] if "." in segment else ""
         return ParsedSource("simpcity", thread,
                             f"https://{cls.HOST}/threads/{thread}/",
-                            _slug_label(slug) or f"线程 {thread}")
+                            _slug_label(slug) or Said("labels.followDiscovery.threadTitle", thread=thread))
 
     def _cookie(self) -> str:
         if self.credential is None:
             raise CredentialError("errors.followSources.simpcityNeedsCookie")
+        # 整条 Cookie 头原样透传，不按 cookie 名挑：站点会话 cookie 的名字前缀会轮换，
+        # 写死名字的取法一换就拿不到登录态。
         return self.credential.require("cookie")[0]
 
     def _check_status(self, response: HttpResponse) -> None:
@@ -3303,7 +3351,7 @@ def parse_source_url(raw_url: str) -> ParsedSource:
     factory = CONNECTORS.get(provider)
     if factory is None:
         raise FollowSourceError("errors.followSources.hostUnknown",
-                                {"host": host, "hosts": "、".join(sorted(_URL_HOSTS))})
+                                {"host": host, "hosts": sorted(_URL_HOSTS)})
     return factory.parse_url(provider, parsed, host)
 
 

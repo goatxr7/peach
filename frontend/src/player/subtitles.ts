@@ -1,14 +1,16 @@
+import { fileDropHandlers } from '../core/file-drop';
+import { postWithProgress } from '../core/upload';
 /* YouTube 字幕列表与选项层级；本地文件和中文搜索接入同一条 TextTrack。 */
 import { api, esc, icon } from '@peach/legacy/core';
 import { setActionBusy, spinnerHtml } from '@peach/legacy/ui';
 import { CAPTION_OPTIONS, mountCaptionStyle, type CaptionKey } from './subtitle-style';
 import type { VjsPlayer } from './types';
-import { SubtitleSession } from './subtitle-memory';
+import { MAX_SUBTITLE_OFFSET_MS, SubtitleSession } from './subtitle-memory';
 import { playerMemory } from './memory';
 import { interfaceLanguage, t } from '../i18n';
 import { serverText } from '../core/server-text';
 
-interface Panels {
+export interface Panels {
   render(html: string, direction: number): HTMLElement;
   open(): void;
   close(): void;
@@ -20,7 +22,8 @@ interface SubtitleFile { index: number; name: string; playable: boolean; languag
 /** 在线字幕找界面语言的那一种：中文界面找简繁中文，其余找英文。服务端回语言标签，语言名按界面语言显示。 */
 const SEARCH_LANGUAGE = interfaceLanguage === 'zh-CN' ? 'zh' : 'en';
 const languageNames = new Intl.DisplayNames([interfaceLanguage], { type: 'language' });
-const languageName = (tag: string): string => { try { return languageNames.of(tag) ?? tag } catch { return tag } };
+/** 语言标签按界面语言说出的语言名；认不出的标签原样返回。 */
+export const languageName = (tag: string): string => { try { return languageNames.of(tag) ?? tag } catch { return tag } };
 /** 在线字幕记在播放记忆里的键；中文沿用改版前的写法，已加载过的不会重复下载。 */
 const onlineKey = (id: string, file: SubtitleFile): string =>
   SEARCH_LANGUAGE === 'zh' ? `subtitlecat:${id}:${file.index}` : `subtitlecat:${id}:${SEARCH_LANGUAGE}:${file.index}`;
@@ -46,9 +49,10 @@ export class SubtitleControls {
   private more = false;
   private searched = false;
 
-  constructor(private player: VjsPlayer, private video: HTMLVideoElement, private panels: Panels) {
+  constructor(private player: VjsPlayer, private video: HTMLVideoElement, private panels: Panels, cc?: HTMLButtonElement) {
     this.styles = mountCaptionStyle(player.el(), video, this.cleanup.signal, playerMemory(player));
-    this.cc = player.el().querySelector<HTMLButtonElement>('.vjs-subtitles-control > button')!;
+    /* 沉浸这类没有控制条的宿主自带按钮传进来；舞台照旧取控制条里那枚 CC。 */
+    this.cc = cc || player.el().querySelector<HTMLButtonElement>('.vjs-subtitles-control > button')!;
     this.cc.innerHTML = subtitleIcon();
     this.cc.onclick = () => {
       const showing = this.tracks().find(track => track.mode === 'showing');
@@ -103,9 +107,19 @@ export class SubtitleControls {
       `<div class="vjs-peach-panel-menu">${choices.map((track, index) => {
         const selected = track ? track.mode === 'showing' : tracks.every(row => row.mode !== 'showing');
         return `<button type="button" class="vjs-peach-menu-option" role="menuitemradio" aria-checked="${selected}" data-subtitle-track="${index}"><span class="vjs-peach-option-check">${selected ? icon('check') : ''}</span><span class="vjs-peach-option-label">${esc(track?.label || track?.language || (track ? t('catalog:playerControls.subtitles') : t('catalog:subtitles.off')))}</span></button>`;
-      }).join('')}<button type="button" class="vjs-peach-caption-action" data-subtitle-file>${t('catalog:subtitles.loadFile')}</button><button type="button" class="vjs-peach-caption-action" data-subtitle-search>${t('catalog:subtitles.searchOnline')}</button></div><p class="vjs-peach-subtitle-status" data-subtitle-status role="status" hidden></p>`, () => { this.page = ''; this.panels.back() }, direction);
+      }).join('')}${tracks.some(track => track.mode === 'showing') ? `<button type="button" class="vjs-peach-caption-action" data-subtitle-timing>${t('catalog:subtitles.timing')}</button>` : ''}<button type="button" class="vjs-peach-caption-action" data-file-drop data-subtitle-file>${t('catalog:subtitles.loadFile')}<small data-copy-key="shell.fileTransfer.dropHere">${t('shell:fileTransfer.dropHere')}</small></button><button type="button" class="vjs-peach-caption-action" data-subtitle-search>${t('catalog:subtitles.searchOnline')}</button></div><p class="vjs-peach-subtitle-status" data-subtitle-status role="status" hidden></p>`, () => { this.page = ''; this.panels.back() }, direction);
     panel.querySelector<HTMLButtonElement>('[data-subtitle-options]')!.onclick = () => this.options();
-    panel.querySelector<HTMLButtonElement>('[data-subtitle-file]')!.onclick = () => this.input.click();
+    panel.querySelector('[data-subtitle-timing]')?.addEventListener('click', () => this.timing());
+    const fileButton = panel.querySelector<HTMLButtonElement>('[data-subtitle-file]')!;
+    fileButton.onclick = () => this.input.click();
+    const drop = fileDropHandlers(false, over => fileButton.toggleAttribute('data-drop-target', over), files => {
+      if (files.length === 1) void this.importFile(files[0]!);
+      else this.status(t('shell:fileTransfer.oneFile'), true);
+    });
+    fileButton.ondragenter = drop.onDragEnter;
+    fileButton.ondragover = drop.onDragOver;
+    fileButton.ondragleave = drop.onDragLeave;
+    fileButton.ondrop = drop.onDrop;
     panel.querySelector<HTMLButtonElement>('[data-subtitle-search]')!.onclick = () => { void this.searchPanel() };
     panel.querySelectorAll<HTMLButtonElement>('[data-subtitle-track]').forEach(button => {
       button.onclick = () => { this.select(choices[Number(button.dataset.subtitleTrack)]!); this.show(0) };
@@ -117,10 +131,61 @@ export class SubtitleControls {
     }
   }
 
+  private timing() {
+    const track = this.tracks().find(row => row.mode === 'showing');
+    if (!track) { this.show(0); return }
+    this.page = 'timing';
+    const limit = MAX_SUBTITLE_OFFSET_MS;
+    const panel = this.panel(this.header(t('catalog:subtitles.timing')) +
+      `<div class="vjs-peach-speed-panel"><div class="vjs-peach-speed-display"><output data-offset-value></output></div>
+        <div class="vjs-peach-speed-slider"><button type="button" class="vjs-peach-speed-button" data-offset-action="earlier" aria-label="${t('catalog:subtitles.timingEarlier')}">${icon('minus')}</button>
+        <input class="vjs-peach-speed-range" type="range" min="${-limit}" max="${limit}" step="100" data-offset-range aria-label="${t('catalog:subtitles.timing')}">
+        <button type="button" class="vjs-peach-speed-button" data-offset-action="later" aria-label="${t('catalog:subtitles.timingLater')}">${icon('plus')}</button></div>
+        <div class="vjs-peach-speed-chips"><span class="vjs-peach-speed-preset"><button type="button" class="vjs-peach-speed-button" data-offset-action="reset" aria-label="${t('catalog:subtitles.timingReset')}">${t('catalog:subtitles.timingValue', { seconds: '0' })}</button>
+        <span class="vjs-peach-speed-preset-label">${t('catalog:subtitles.timingReset')}</span></span></div></div>
+        <p class="vjs-peach-subtitle-status" data-subtitle-status role="status" hidden></p>`, () => this.show(-1));
+    const value = panel.querySelector<HTMLOutputElement>('[data-offset-value]')!;
+    const range = panel.querySelector<HTMLInputElement>('[data-offset-range]')!;
+    const reset = panel.querySelector<HTMLButtonElement>('[data-offset-action="reset"]')!;
+    const format = new Intl.NumberFormat(interfaceLanguage, { signDisplay: 'exceptZero', maximumFractionDigits: 1 });
+    const sync = () => {
+      const offset = this.session.offset(track);
+      value.value = t('catalog:subtitles.timingValue', { seconds: format.format(offset / 1000) });
+      range.value = String(offset);
+      range.setAttribute('aria-valuetext', value.value);
+      range.style.setProperty('--peach-speed-percent', `${(offset + limit) / (2 * limit) * 100}%`);
+      reset.setAttribute('aria-pressed', String(offset === 0));
+    };
+    const save = async (offset: number) => {
+      if (track.mode !== 'showing') { this.show(0); return }
+      const saved = this.session.setOffset(track, Math.min(limit, Math.max(-limit, offset)));
+      sync();
+      try {
+        await saved;
+        panel.querySelector<HTMLElement>('[data-subtitle-status]')!.hidden = true;
+      } catch (error) {
+        if (this.page === 'timing' && panel.isConnected && !panel.inert) {
+          this.status(error instanceof Error ? error.message : t('catalog:subtitleMemory.saveFailed'), true);
+        }
+      }
+    };
+    range.oninput = () => { this.session.previewOffset(track, Number(range.value)); sync() };
+    range.onchange = () => void save(Number(range.value));
+    panel.querySelector<HTMLButtonElement>('[data-offset-action="earlier"]')!.onclick = () => void save(this.session.offset(track) - 500);
+    panel.querySelector<HTMLButtonElement>('[data-offset-action="later"]')!.onclick = () => void save(this.session.offset(track) + 500);
+    reset.onclick = () => void save(0);
+    sync();
+  }
+
+  private styleSample() {
+    return '<div class="vjs-peach-caption-sample"><div class="vjs-peach-caption-window"><span class="vjs-peach-caption-line" data-copy-key="catalog.subtitleStyle.sample">' +
+      esc(t('catalog:subtitleStyle.sample')) + '</span></div></div>';
+  }
+
   private options(direction = 1) {
     this.page = 'options';
     const current = this.styles.current();
-    const panel = this.panel(this.header(t('catalog:subtitles.options')) + `<div class="vjs-peach-panel-menu">${Object.entries(CAPTION_OPTIONS).map(([key, option]) => {
+    const panel = this.panel(this.header(t('catalog:subtitles.options')) + this.styleSample() + `<div class="vjs-peach-panel-menu">${Object.entries(CAPTION_OPTIONS).map(([key, option]) => {
       const label = option.values.find(([value]) => value === current[key as CaptionKey])?.[1] || '';
       return `<button type="button" class="vjs-peach-caption-setting" data-subtitle-style="${key}"><span>${esc(option.label)}</span><b>${esc(label)}</b>${icon('player-menu-next')}</button>`;
     }).join('')}<button type="button" class="vjs-peach-caption-action" data-subtitle-reset>${t('catalog:subtitles.resetStyle')}</button></div>`, () => this.show(-1), direction);
@@ -133,7 +198,7 @@ export class SubtitleControls {
   private styleOptions(key: CaptionKey) {
     this.page = 'style';
     const option = CAPTION_OPTIONS[key];
-    const panel = this.panel(this.header(option.label) + `<div class="vjs-peach-panel-menu">${option.values.map(([value, label]) => {
+    const panel = this.panel(this.header(option.label) + this.styleSample() + `<div class="vjs-peach-panel-menu">${option.values.map(([value, label]) => {
       const selected = this.styles.current()[key] === value;
       return `<button type="button" class="vjs-peach-menu-option" role="menuitemradio" aria-checked="${selected}" data-subtitle-value="${esc(value!)}"><span class="vjs-peach-option-check">${selected ? icon('check') : ''}</span><span class="vjs-peach-option-label">${esc(label!)}</span></button>`;
     }).join('')}</div>`, () => this.options(-1));
@@ -161,7 +226,12 @@ export class SubtitleControls {
     try {
       await this.session.ready;
       if (signal.aborted) return;
-      const text = await this.text(await fetch(`/api/subtitles/convert?name=${encodeURIComponent(file.name)}`, { method: 'POST', body: file, signal }));
+      const text = await this.text(await postWithProgress(`/api/subtitles/convert?name=${encodeURIComponent(file.name)}`,
+        file, {}, ({ loaded, total, sent }) => {
+          const label = t(sent ? 'shell:fileTransfer.processing' : 'shell:fileTransfer.uploading');
+          const percentage = !sent && total ? new Intl.NumberFormat(interfaceLanguage, { style: 'percent' }).format(loaded / total) : '';
+          this.status(percentage ? `${label} ${percentage}` : label, false, true);
+        }, signal));
       const key = `file:${file.name}:${file.size}:${file.lastModified}`;
       await this.session.import(text, file.name, key, signal);
       if (!signal.aborted) { this.show(0); this.status(t('catalog:subtitles.loaded', { fileName: file.name })) }
@@ -257,4 +327,26 @@ export class SubtitleControls {
     finally { setActionBusy(button, false); if (list) list.inert = false }
   }
 
+}
+
+/** 沉浸这类没有设置菜单的宿主：一个单层面板容器加打开、关闭与返回，够 `SubtitleControls` 用（#585）。
+ *  面板内容复用设置菜单那套类名与样式（`vjs-peach-panel*`），点外面收起。容器随宿主的生命周期走，
+ *  `signal` 中止时摘掉点外面收起的监听。 */
+export function subtitlePanels(menu: HTMLElement, signal: AbortSignal): Panels {
+  const close = () => { menu.hidden = true };
+  document.addEventListener('pointerdown', (event) => {
+    if (!menu.hidden && !menu.contains(event.target as Node)) close();
+  }, { signal });
+  return {
+    render(html: string): HTMLElement {
+      const panel = document.createElement('div');
+      panel.className = 'vjs-peach-panel';
+      panel.innerHTML = html;
+      menu.replaceChildren(panel);
+      return panel;
+    },
+    open: () => { menu.hidden = false },
+    close,
+    back: close,
+  };
 }

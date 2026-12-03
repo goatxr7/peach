@@ -137,8 +137,8 @@ describe('混排作品的画面框',()=>{
   try{
    const page=opened.page,reason='同出演者 · 标签接近 · 同厂牌 · 同系列';
    await page.route(url=>url.pathname==='/api/related',route=>route.fulfill({json:{items:[14,15].map((id,index)=>({
-    id,name:index?'PCH-015 沿海旅行摄影记录的完整篇章':'PCH-014 海边',creator:'旅行摄影作者',location:'local',has_thumb:true,
-    size:4096,duration:120,why:reason,tags:[],
+    id,name:index?'PCH-015 沿海旅行摄影记录的完整篇章':'PCH-014 海边',creator:'旅行摄影作者',location:'local',has_thumb:index===0,
+    size:4096,duration:index?6516:120,why:reason,tags:[],
    }))}}));
    await page.reload({waitUntil:'load'});await page.locator('[data-media-next-reason]').first().waitFor();await settle(page);
    const rows=await page.locator('[data-media-next-row] [data-media-card]').evaluateAll(nodes=>nodes.map(node=>({
@@ -146,6 +146,13 @@ describe('混排作品的画面框',()=>{
     byline:node.querySelector('[data-media-byline]')!.getBoundingClientRect().bottom,
    })));
    assert.ok(rows.every(row=>row.why>=row.byline));assert.ok(Math.abs(rows[0].height-rows[1].height)<1);
+   const missingArtwork=page.locator('[data-media-next-row] [data-artwork-gap="pending"]');
+   const durationClear=await missingArtwork.evaluate(node=>{
+    const action=node.querySelector('button')!.getBoundingClientRect();
+    const duration=node.parentElement!.querySelector('[data-media-duration]')!.getBoundingClientRect();
+    return action.bottom<=duration.top;
+   });
+   assert.ok(durationClear,'补图按钮与长时长角标各有独立位置');
    const url=page.url();await page.locator('[data-media-next-reason]').first().click();
    const popup=page.getByRole('dialog',{name:'推荐理由',exact:true});await popup.waitFor();
    assert.equal((await popup.innerText()).trim(),reason);assert.equal(page.url(),url);
@@ -248,7 +255,7 @@ describe('混排作品的画面框',()=>{
      const [w,h]=tall?[480,876]:[480,850];
      return route.fulfill({contentType:'image/svg+xml',body:`<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"><rect width="${w}" height="${h}" fill="white"/></svg>`});
     });
-    await page.goto(requiredEnv('PEACH_E2E_ORIGIN')+'/?orient='+encodeURIComponent('竖屏'),{waitUntil:'load'});
+    await page.goto(requiredEnv('PEACH_E2E_ORIGIN')+'/?orient=portrait',{waitUntil:'load'});
     await page.evaluate(()=>{document.documentElement.dataset.theme='light';document.documentElement.classList.remove('dark')});
     const frames=page.locator('#grid [data-media-pic][data-pic-portrait]');
     await frames.first().waitFor();
@@ -303,7 +310,7 @@ describe('混排作品的画面框',()=>{
   try{
    const page=await context.newPage();
    await openHome(page,'small',i=>i===0?{
-    name:'FC2-PPV-4728193 夏の終わり',code:'FC2-PPV-4728193',display_title:'夏の終わり',edition_badges:['中字','无码','无码破解'],
+    name:'FC2-PPV-4728193 夏の終わり',code:'FC2-PPV-4728193',display_title:'夏の終わり',edition_badges:['chinese-subtitles','uncensored','uncensored-crack'],
     part_group:{key:'p',seed_id:91000,count:128},
    }:{});
    const first=page.locator('#grid [data-media-grid] > [data-media-card]').first();

@@ -111,7 +111,7 @@ def digest(value: str) -> str:
 
 
 def issue(policy: dict, days: int, sessions: Sessions | None = None, *,
-          device: str = "", network: str = "", remote: bool = False) -> tuple[str, int | None]:
+          device: str = "", network: str = "", remote: bool = False, password_login: bool = False) -> tuple[str, int | None]:
     """签发令牌并登记这台设备；记录写不进去时抛 OSError，不发一个校验不过的令牌。"""
     if type(days) is not int or not 0 <= days <= 365:
         raise UserValueError("errors.access.invalidRememberDays")
@@ -119,7 +119,7 @@ def issue(policy: dict, days: int, sessions: Sessions | None = None, *,
     expires = int(time.time()) + seconds
     # 随机 `id` 让同一秒、同一时长的两次登录也各得一个令牌，记录里才是两行。
     value = _signer(policy).dumps({"revision": policy["revision"], "expires": expires,
-                                   "id": secrets.token_urlsafe(16)})
+                                   "id": secrets.token_urlsafe(16), "password_login": password_login})
     if sessions is not None:
         sessions.add(policy["revision"], digest(value), expires=expires,
                      device=device, network=network, remote=remote)
@@ -127,7 +127,7 @@ def issue(policy: dict, days: int, sessions: Sessions | None = None, *,
 
 
 def valid_session(policy: dict, value: str, sessions: Sessions | None = None, *,
-                  device: str = "", network: str = "", remote: bool = False) -> bool:
+                  device: str = "", network: str = "", remote: bool = False, require_password: bool = False) -> bool:
     """核签名、代次与期限；给了设备记录时还要求记录里有这一行。
 
     升级前签发的令牌载荷里没有 `id`，记录里也没有它：头一次见到时补登一行，不让已登录
@@ -138,6 +138,7 @@ def valid_session(policy: dict, value: str, sessions: Sessions | None = None, *,
     try:
         payload = _signer(policy).loads(value)
         if (payload["revision"] != policy["revision"]
+                or (require_password and (policy["mode"] != "password" or payload.get("password_login", True) is not True))
                 or type(payload["expires"]) is not int or payload["expires"] <= time.time()):
             return False
     except (BadData, KeyError, TypeError):
@@ -159,12 +160,21 @@ _BROWSERS = (("EdgiOS/", "Edge"), ("EdgA/", "Edge"), ("Edg/", "Edge"), ("OPR/", 
              ("CriOS/", "Chrome"), ("Chrome/", "Chrome"), ("Safari/", "Safari"))
 
 
+#: 安卓平板的系统词。会话文件里旧会话记的是中文原值，列出时换成它（会话到期后自然消失）。
+ANDROID_TABLET, _LEGACY_ANDROID_TABLET = "Android tablet", "Android 平板"
+
+
+def _current_device(device: str) -> str:
+    system = device.rpartition(" · ")[2]
+    return device[:len(device) - len(system)] + ANDROID_TABLET if system == _LEGACY_ANDROID_TABLET else device
+
+
 def device_name(user_agent: str) -> str:
     """User-Agent 只取浏览器与系统两个词，原文不落盘；认不出时留空，由页面写「未识别」。"""
     browser = next((name for mark, name in _BROWSERS if mark in user_agent), "")
     system = next((name for mark, name in _SYSTEMS if mark in user_agent), "")
     if system == "Android" and "Mobile" not in user_agent:
-        system = "Android 平板"  # Android 平板的 User-Agent 不带 Mobile；页面据此换平板图标
+        system = ANDROID_TABLET  # 安卓平板的 User-Agent 不带 Mobile；页面据此换平板图标并按界面语言写名字
     return " · ".join(part for part in (browser, system) if part)
 
 
@@ -298,7 +308,7 @@ class Sessions:
         if data["revision"] != revision:
             return []
         now = time.time()
-        rows = [{"id": row["id"], "device": row["device"], "network": row["network"], "remote": row["remote"],
+        rows = [{"id": row["id"], "device": _current_device(row["device"]), "network": row["network"], "remote": row["remote"],
                  "created_at": row["created_at"], "last_seen": row["last_seen"], "expires": row["expires"],
                  "legacy": row["legacy"], "current": key == current}
                 for key, row in data["sessions"].items() if row["expires"] > now]

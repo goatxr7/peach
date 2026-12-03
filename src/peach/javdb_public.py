@@ -8,23 +8,25 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from concurrent.futures import Future
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from contextvars import ContextVar
-from datetime import datetime
+from datetime import date, datetime
 from urllib.parse import urlencode, urlsplit
 
 from PIL import Image
 
 from .catalog_rules import normalise_code_key, release_identity, same_release_code
+from .coded_text import Said, parallel
+from .catalog_vocabulary import RESOURCE_CHINESE_SUBTITLES, RESOURCE_HD
 from .http import HttpRequest, HttpxTransport, response_text
 from .scripting import HostLimiter
 from .user_agent import JAVDB_APP_USER_AGENT
 from .jav_cache import DAY, PublicSnapshots, cache_lifetime
-from .javdb_identity import RULE, cache_key as identity_cache_key, current_evidence
-from .metadata import RelayableError
-from .user_messages import UserValueError
+from .javdb_identity import RULE, cache_key as identity_cache_key, current_evidence, fanza_regular_id
+from .metadata import RelayableError, relay_args
+from .user_messages import UserValueError, nested_message
 
 WEB = "https://catembylegacy.fastcdn.dpdns.org"
 #: 接口主机按序使用（ADR-0148）。2026-11-05 实测三家对同一作品给出同一份详情，网页签名与 App 签名都收；
@@ -45,6 +47,9 @@ MAX_REVIEW_PAGES = 8
 API_INTERVAL = 0.5
 #: 接口要求登录后，搜索与作品资料这么久内不再问接口，直接读网页；过后再试一次接口。
 LOGIN_SECONDS = 6 * 3600
+#: 同一键已有请求在途时最多等它多久。在途请求不过停点，最慢是几次 15 秒的接口请求加 30 秒的网页读取，
+#: 与快照文件锁的 120 秒同一量级；等满按来源暂不可用处理，不让 Web 请求和别的任务一直挂着。
+PENDING_WAIT_SECONDS = 120.0
 _UNAVAILABLE = "errors.javdbPublic.unavailable"
 _JS_IDENTIFIER = r'[A-Za-z_$][A-Za-z0-9_$]*'
 _CACHE_ROOT = ContextVar('jav_public_cache_root', default=None)
@@ -52,7 +57,11 @@ _CACHE_READS = ContextVar('jav_public_cache_reads', default=None)
 
 
 def public_signature_parts(script: str) -> tuple[str, str] | None:
-    """从公开请求头的签名计算式读取常量，不执行来源脚本。"""
+    """从公开请求头的签名计算式读取常量，不执行来源脚本。
+
+    按 `jdsignature` 请求头的调用与计算式结构定位，标识符一律通配：
+    压缩器生成的变量名随每次前端构建变化。
+    """
     calls = set(re.findall(r'\bjdsignature\s*:\s*(' + _JS_IDENTIFIER + r')\s*\(\s*\)', script))
     if len(calls) != 1:
         return None
@@ -81,6 +90,29 @@ def public_signature_parts(script: str) -> tuple[str, str] | None:
             return None
         values.append(value)
     return values[0], values[1]
+
+
+#: 作品资料当本地资料留存所需的字段：标题、发行日与封面都取到了才算齐。
+DURABLE_WORK_FIELDS = ("title", "release_date", "cover_url")
+
+
+def work_hold(key: str, result, released: str | None, today) -> dict:
+    """这份快照留多久：`{'durable': True}` 当本地资料固定，`{'until': 发行日}` 留到发行日再补取一次，空表按缓存规则过期。
+
+    只收作品身份与作品资料：番号认出的作品 id 找到了就不会变；作品资料要字段齐全，发行日当天或之后取得的固定，
+    发行前取得的留到发行日（发行前常缺演员、封面会换）。磁链、评论、图片会陆续更新，从不固定。
+    """
+    if key.startswith("movie-id:"):
+        return {"durable": True} if result else {}
+    if (not key.startswith("movie:") or not isinstance(result, dict)
+            or not all(result.get(name) for name in DURABLE_WORK_FIELDS)):
+        return {}
+    shown = (released or "")[:10]
+    try:
+        date.fromisoformat(shown)
+    except ValueError:
+        return {}
+    return {"durable": True} if shown <= today.isoformat() else {"until": shown}
 
 
 @contextmanager
@@ -190,10 +222,11 @@ class PublicRequestBudget:
     started: float = 0
     stop_reason: str = ""
     paused_at_start: float = 0.0
+    control: object = None
 
     def check(self):
-        from .task_control import CURRENT
-        control = CURRENT.get()
+        # 用开始计时那一刻的任务控制：取数据时屏蔽了停点（`_settled`），这时再读 CURRENT 是空的。
+        control = self.control
         paused = control.paused_seconds - self.paused_at_start if control is not None else 0.0
         for reason, exhausted in (
                 ("request_budget", self.requests >= self.max_requests),
@@ -204,12 +237,48 @@ class PublicRequestBudget:
                 raise PublicBudgetExceeded("errors.javdbPublic.budgetExceeded")
 
 
+@contextmanager
+def _settled():
+    """先过一次停点，之后到退出前任务暂停与馆藏处理暂停都不再响应。
+
+    里面只有带期限的请求（接口 15 秒、网页读取 30 秒），暂停在它们做完后的下一个停点生效。
+    """
+    from .processing_control import CURRENT as PROCESSING
+    from .task_control import committing
+    processing = PROCESSING.get()
+    if processing is not None:
+        processing.checkpoint('work')
+    with committing():
+        token = PROCESSING.set(None)
+        try:
+            yield
+        finally:
+            PROCESSING.reset(token)
+
+
 def actor_gender(actor: dict) -> str:
     """公开协议的明确性别字段；缺失和未知值保留未知。"""
     value = actor.get("gender")
     if type(value) is int:
         return {0: "female", 1: "male"}.get(value, "unknown")
     return value if value in ("female", "male") else "unknown"
+
+
+def verified_fanza_regular(movies: list[dict], regular: str, *, series_field: str = 'series_id') -> dict | None:
+    """用详情原题、女优 ID、时长和已知系列核对通常版。"""
+    if fanza_regular_id(movies) != regular:
+        return None
+    performers = [{actor['id'] for actor in movie.get('actors') or []
+                   if isinstance(actor, dict) and isinstance(actor.get('id'), str)
+                   and actor_gender(actor) == 'female'} for movie in movies]
+    duration = movies[0].get('duration')
+    if (not performers[0] or performers[0] != performers[1]
+            or type(duration) is not int or duration <= 0 or movies[1].get('duration') != duration):
+        return None
+    series = [movie.get(series_field) for movie in movies]
+    if all(series) and series[0] != series[1]:
+        return None
+    return next(movie for movie in movies if movie['id'] == regular)
 
 
 class PublicAPI:
@@ -252,7 +321,11 @@ class PublicAPI:
             self.page_context.reset(token)
 
     def _login_walled(self, ask, path, parse):
-        """搜索与作品资料：接口答就用接口；要求登录时改读网页，评论与磁链不经这里、照常问接口。"""
+        """搜索与作品资料：接口答就用接口；要求登录时改读网页，评论与磁链不经这里、照常问接口。
+
+        网页那一站在冷却或本趟预算用完时（`SourcePaused`）交 `PublicSourcePaused`，沿用旧快照、不往外冒。
+        """
+        from .scraping_access import SourcePaused
         from .sources.base import SourceFailure
         if self.clock() >= self.login_until:
             try:
@@ -264,6 +337,8 @@ class PublicAPI:
             raise PublicLoginRequired(_UNAVAILABLE)
         try:
             return parse(reader(path))
+        except SourcePaused as error:
+            raise PublicSourcePaused(*relay_args(error)) from error
         except (OSError, ValueError, TypeError, AttributeError, KeyError, SourceFailure) as error:
             raise PublicSourceUnavailable(_UNAVAILABLE) from error
 
@@ -271,7 +346,7 @@ class PublicAPI:
     def request_budget(self, budget: PublicRequestBudget):
         budget.started = time.monotonic()
         from .task_control import CURRENT
-        control = CURRENT.get()
+        control = budget.control = CURRENT.get()
         budget.paused_at_start = control.paused_seconds if control is not None else 0.0
         token = self.request_context.set(budget)
         try:
@@ -420,12 +495,28 @@ class PublicAPI:
     def _cached(self, key, fetch, *, released=None, refresh=False):
         cache_key = self._cache_key(key)
         image = key.startswith('image:')
-        store = self._store()
+        found, result = self._remembered(key, cache_key, image=image, refresh=refresh)
+        if found:
+            return result
+        # 下面要占住同键的在途 Future、来源锁或图片名额。暂停只在这里响应：锁内的请求停在
+        # 暂停点上，别的任务和 Web 请求就会陪着它一直等到用户点继续。
+        with _settled():
+            return self._load(key, cache_key, image, fetch, released=released, refresh=refresh)
+
+    def _remembered(self, key, cache_key, *, image, refresh):
         with self.lock:
             memory = self._memory(cache_key, image=image, refresh=refresh)
-            if memory is not None:
-                result, snapshot, error = memory
-                _record_read(key, snapshot, error)
+        if memory is None:
+            return False, None
+        result, snapshot, error = memory
+        _record_read(key, snapshot, error)
+        return True, result
+
+    def _load(self, key, cache_key, image, fetch, *, released, refresh):
+        store = self._store()
+        with self.lock:
+            found, result = self._remembered(key, cache_key, image=image, refresh=refresh)
+            if found:
                 return result
             snapshot = self.snapshots.get(cache_key)
             future = self.pending.get(cache_key)
@@ -433,7 +524,10 @@ class PublicAPI:
             if owner:
                 future = self.pending[cache_key] = Future()
         if not owner:
-            result = future.result()
+            try:
+                result = future.result(timeout=PENDING_WAIT_SECONDS)
+            except FutureTimeout:
+                raise PublicSourceUnavailable(_UNAVAILABLE) from None
             failed = self.failures.get(cache_key)
             _record_read(key, self.snapshots.get(cache_key), failed[1] if failed else None)
             return result
@@ -484,8 +578,11 @@ class PublicAPI:
             if isinstance(result, dict):
                 released = result.get('release_date') or released
             released = released if isinstance(released, str) else None
-            snapshot = self._store().save(identity_cache_key(key), result, released)
-        lifetime = 6 * 3600 if image else cache_lifetime(snapshot.released, datetime.fromtimestamp(self.wallclock()).date())
+            today = datetime.fromtimestamp(self.wallclock()).date()
+            snapshot = self._store().save(identity_cache_key(key), result, released,
+                                          **work_hold(key, result, released, today))
+        lifetime = 6 * 3600 if image else None if snapshot.durable else cache_lifetime(
+            snapshot.released, datetime.fromtimestamp(self.wallclock()).date())
         remaining = lifetime if image else None if lifetime is None else max(0, snapshot.saved + lifetime - self.wallclock())
         with self.lock:
             self.cache[cache_key] = (float('inf') if remaining is None else self.clock() + remaining, result)
@@ -499,10 +596,15 @@ class PublicAPI:
                 self.failures.pop(removed, None)
         return snapshot
 
+    def search_movies(self, query: str) -> list[dict]:
+        from .sources.javdb import page_search_rows
+        return self._login_walled(
+            lambda: self._rows("/v2/search", "movies", {"q": query, "type": "movie", "page": 1}),
+            "/search?" + urlencode({"q": query, "f": "all"}), page_search_rows)
+
     def movie(self, code: str, *, refresh=False, source_id=None) -> dict:
         """番号对应的来源作品。来源去掉 MGS 的数字前缀（`259LUXU-891` 记作 `LUXU-891`），
         搜索词与身份核对都按 `release_identity` 认同一部作品。"""
-        from .sources.javdb import page_search_rows
         canonical = normalise_code_key(code)
         matches = []
 
@@ -510,9 +612,7 @@ class PublicAPI:
             nonlocal matches
             product = re.fullmatch(r'FC2-PPV-(\d+)', canonical)
             query = product[1] if product else release_identity(canonical) or canonical
-            rows = self._login_walled(
-                lambda: self._rows("/v2/search", "movies", {"q": query, "type": "movie", "page": 1}),
-                "/search?" + urlencode({"q": query, "f": "all"}), page_search_rows)
+            rows = self.search_movies(query)
             matches = [row for row in rows if isinstance(row, dict)
                        and same_release_code(canonical, row.get("number"))]
             if not matches:
@@ -535,7 +635,7 @@ class PublicAPI:
                     return resolved
             if len(identities) != 1:
                 raise PublicIdentityAmbiguous("errors.javdbPublic.identityAmbiguous",
-                                              {"identities": '、'.join(identities)})
+                                              {"identities": list(identities)})
             movie_id = identities[0]
         elif isinstance(source_id, str) and re.fullmatch(r'[A-Za-z0-9]+', source_id):
             movie_id = source_id
@@ -545,25 +645,12 @@ class PublicAPI:
         return self._movie(canonical, movie_id, refresh=refresh)
 
     def _regular_edition(self, canonical, identities, matches, *, refresh):
-        from .javdb_identity import fanza_regular_id
         rows = list({row['id']: row for row in matches}.values())
         regular = fanza_regular_id(rows)
         if regular is None or set(identities) != {row['id'] for row in rows}:
             return None
         movies = [self._movie(canonical, identity, refresh=refresh) for identity in identities]
-        if fanza_regular_id(movies) != regular:
-            return None
-        performers = [{actor['id'] for actor in movie.get('actors') or []
-                       if isinstance(actor, dict) and isinstance(actor.get('id'), str)
-                       and actor_gender(actor) == 'female'} for movie in movies]
-        duration = movies[0].get('duration')
-        if (not performers[0] or performers[0] != performers[1]
-                or type(duration) is not int or duration <= 0 or movies[1].get('duration') != duration):
-            return None
-        series = [movie.get('series_id') for movie in movies]
-        if all(series) and series[0] != series[1]:
-            return None
-        return next(movie for movie in movies if movie['id'] == regular)
+        return verified_fanza_regular(movies, regular)
 
     def _movie(self, canonical, movie_id, *, refresh):
 
@@ -605,8 +692,8 @@ class PublicAPI:
             raise PublicSourceUnavailable("errors.javdbPublic.unrecognizedFormat")
         return [row for row in rows if isinstance(row, dict)]
 
-    def peek_movie(self, code: str) -> dict | None:
-        """只读已取得的资料，不触发网络；供发现排序投影。"""
+    def peek_movie_identity(self, code: str) -> str | None:
+        """只读当前确认的唯一来源身份，歧义和缺失保持未取得。"""
         with self.lock:
             canonical = normalise_code_key(code)
             identity_key = 'movie-id:' + canonical
@@ -617,7 +704,17 @@ class PublicAPI:
                 identity = stored.value if stored else None
             if not isinstance(identity, list) or len(identity) != 1:
                 return None
-            key = f'movie:{canonical}:{identity[0]}'
+            value = identity[0]
+            return value if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9]+', value) else None
+
+    def peek_movie(self, code: str) -> dict | None:
+        """只读已取得的资料，不触发网络；供发现排序投影。"""
+        with self.lock:
+            identity = self.peek_movie_identity(code)
+            if identity is None:
+                return None
+            canonical = normalise_code_key(code)
+            key = f'movie:{canonical}:{identity}'
             cache_key = self._cache_key(key)
             hit = self.cache.get(cache_key)
             snapshot = self.snapshots.get(cache_key) or self._store().load(identity_cache_key(key))
@@ -664,11 +761,13 @@ class PublicAPI:
                             released=movie.get('release_date'), refresh=refresh)
 
     def resources(self, code: str, *, refresh=False, review_pages=MAX_REVIEW_PAGES) -> dict:
-        """磁链区与评论正文的资源链接；一侧未取得只记警告，作品身份未取得直接抛出。"""
+        """磁链区与评论正文的资源链接；一侧未取得只记警告，作品身份未取得直接抛出。
+
+        `refresh` 只重取磁链与评论；作品资料按快照规则复用（发行后齐全的固定，其余当天有效）。"""
         from .downloads import parse_magnet
         from .sources.javdb import merge_resources, parse_comment_text
 
-        movie = self.movie(code, refresh=True) if refresh else self.movie(code)
+        movie = self.movie(code)
         source_url = "https://javdb.com/v/" + movie["id"]
         warnings = []
         items = {}
@@ -676,9 +775,17 @@ class PublicAPI:
         try:
             rows = self.magnets(code, refresh=refresh, movie=movie)
         except PublicSourceUnavailable as error:
+            if isinstance(error, PublicLoginRequired) and self.page_context.get() is not None:
+                from .sources.base import SourceFailure
+                from .sources.javdb import page_resources
+                from .metadata import relay_args
+                try:
+                    return page_resources(code, movie, self.page_context.get(), review_pages=review_pages)
+                except SourceFailure as page_error:
+                    raise PublicSourceUnavailable(*relay_args(page_error)) from page_error
             rows = []
             magnet_failed = True
-            warnings.append("磁链区资源未取得：" + str(error))
+            warnings.append(Said("labels.javdbPublic.magnetsUnfetched", error=nested_message(error)))
         for row in rows:
             try:
                 magnet = parse_magnet(str(row.get("hash") or ""))
@@ -686,7 +793,8 @@ class PublicAPI:
                 continue
             if magnet.info_hash in items:
                 continue
-            attributes = [label for key, label in (("cnsub", "中字"), ("hd", "高清")) if row.get(key)]
+            attributes = [label for key, label in (("cnsub", RESOURCE_CHINESE_SUBTITLES), ("hd", RESOURCE_HD))
+                          if row.get(key)]
             items[magnet.info_hash] = {"id": "magnet:" + magnet.info_hash, "protocol": "magnet",
                 "info_hash": magnet.info_hash, "uri": magnet.uri, "name": row.get("name") or code,
                 "size": magnet_size(row.get("size")), "files": str(row.get("files_count") or ""),
@@ -703,12 +811,12 @@ class PublicAPI:
                 if len(reviews) < PAGE_SIZE:
                     break
             else:
-                warnings.append(f"已查询前 {review_pages} 页评论资源。")
+                warnings.append(Said("labels.javdbPublic.reviewPagesQueried", pages=review_pages))
         except PublicSourceUnavailable as error:
             comments_failed = True
-            warnings.append("评论资源未取得：" + str(error))
+            warnings.append(Said("labels.javdbPublic.commentsUnfetched", error=nested_message(error)))
         return {"items": merge_resources([*items.values(), *comments]), "warnings": warnings,
-                "source_url": source_url, "magnet_failed": magnet_failed, "comments_failed": comments_failed}
+                **parallel("warning", warnings), "source_url": source_url, "magnet_failed": magnet_failed, "comments_failed": comments_failed}
 
     def official_preview(self, code, fetch, *, released=None, refresh=False, provider='prestige', source_id=None):
         """预告按来源独立保存；DMM、JavDB 和未提供的预告每天可再检查。"""

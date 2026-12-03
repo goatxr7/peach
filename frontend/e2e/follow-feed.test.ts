@@ -253,6 +253,7 @@ describe('关注页岛', () => {
         const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
         return {
           collection: [getComputedStyle(collection).opacity, getComputedStyle(collection).visibility],
+          collectionRadius: getComputedStyle(collection).borderTopRightRadius,
           actions: getComputedStyle(actions).opacity,
           hitCollection: hit?.closest('[data-follow-collection]') === collection,
           /* 计数与操作键都贴封面右上角那一格，上沿与右沿相对封面格的偏移。 */
@@ -265,6 +266,8 @@ describe('关注页岛', () => {
       assert.deepEqual(rest.collection, ['1', 'visible'], '不悬停时合并计数没有显示');
       assert.equal(rest.actions, '0', '不悬停时操作键已经露出来');
       assert.equal(rest.hitCollection, true, '不悬停时合并计数接不到指针');
+      assert.deepEqual(rest.collectionCorner, [6, 6]);
+      assert.equal(rest.collectionRadius, '8px');
 
       await card.locator('[data-follow-open]').hover();
       const hovered = await read();
@@ -367,7 +370,8 @@ describe('关注页岛', () => {
       await searchIs(page, '?author=name%3Amira');
       await page.locator('button[data-follow-work="zelda"]').click();
       await searchIs(page, '?author=name%3Amira&work=zelda');
-      await page.locator('button[data-follow-tag="loop"]').click();
+      await page.locator('[data-table-column-filter="follow-tags"]').click();
+      await page.locator('[data-filter-option="loop"]').click();
       await searchIs(page, '?author=name%3Amira&tag=loop&work=zelda');
       const drops = await page.locator('[data-follow-drop]').evaluateAll((buttons) =>
         buttons.map((button) => (button as HTMLElement).dataset.followDropKind));
@@ -383,6 +387,45 @@ describe('关注页岛', () => {
       await page.locator('button[data-follow-author="name:mira"]').click();
       await searchIs(page, '?work=zelda');
       assert.deepEqual(opened.problems, []);
+    } finally {
+      await opened.close();
+    }
+  });
+
+  it('排序菜单在悬停其它方向时仍标出当前方向', { timeout: 60_000 }, async () => {
+    const opened = await openFollowFeed(browser, '/follow', DESKTOP);
+    try {
+      const { page } = opened;
+      await page.locator('[data-follow-sort="new"]').click();
+      const menu = page.locator('[data-sort-direction-menu]');
+      const asc = menu.locator('[data-filter-option="asc"]');
+      const desc = menu.locator('[data-filter-option="desc"]');
+      await asc.hover();
+      const [first, second] = await Promise.all([asc.boundingBox(), desc.boundingBox()]);
+      assert.ok(first && second && second.y > first.y + first.height);
+      assert.equal(await desc.getAttribute('aria-pressed'), 'true');
+      assert.ok(await desc.locator('svg').isVisible());
+      assert.equal(await asc.locator('svg').count(), 0);
+    } finally {
+      await opened.close();
+    }
+  });
+
+  it('排序请求在途时列表显示骨架，完成后恢复卡片', { timeout: 60_000 }, async () => {
+    const opened = await openFollowFeed(browser, '/follow', DESKTOP);
+    try {
+      const { page, stub } = opened;
+      stub.hold = url => url.searchParams.get('sort') === 'hot';
+      const requested = page.waitForRequest(request => new URL(request.url()).searchParams.get('sort') === 'hot'
+        && new URL(request.url()).pathname === '/api/follow');
+      await page.locator('[data-follow-sort="hot"]').click();
+      await page.locator('[data-filter-option="desc"]').click();
+      await requested;
+      const list = page.locator('[data-follow-list-body] [data-content-current]');
+      assert.equal(await list.evaluate(node => (node as HTMLElement).inert), true);
+      assert.ok(await page.locator('[data-follow-list-body] [data-content-skeleton]').isVisible());
+      await stub.release();
+      await page.locator('[data-follow-list-body] [data-content-current]:not([inert]) [data-follow-item]').first().waitFor();
     } finally {
       await opened.close();
     }

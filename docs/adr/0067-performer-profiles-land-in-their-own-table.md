@@ -1,7 +1,8 @@
 # ADR-0067：女优资料落 `performer_profile` 单表，avwikidb 只作编号与交叉核对
 
-- 状态：Accepted
+- 状态：已采纳
 - 日期：2026-09-25
+- 被修订：[ADR-0074](0074-offsite-single-works-vouch-for-a-cover-face.md)（第六条「两站的图都不作头像」的适用范围）
 
 ## 背景
 
@@ -14,7 +15,7 @@ avwikidb.com 另有一份女优库：女优页 `/actor/<编号>/` 带 JSON-LD `P
 身高、出生日期、DMM 小图），作品页 `/work/<番号>/` 的 JSON-LD `Movie` 列着出演女优与编号。
 站内搜索是 Next.js 页面上的弹层，地址形态未取得。两站的图都是 125×125。
 
-展示方式用户还没定，这一轮只做数据层与后继。
+展示方式用户还没定，本 ADR 只做数据层与后继。
 
 ## 决策
 

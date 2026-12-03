@@ -41,6 +41,23 @@ from support.ledger import fresh_ledger
 class ReviewQueueTests(unittest.TestCase):
     """复核队列：候选来源、稳定主键、批准的权威值与写入边界。"""
 
+    def test_source_tag_candidate_lands_the_original_spelling(self):
+        from peach.metadata_auto_apply import _apply_metadata_candidate
+
+        self._asset(400, "EXM-001", "EXM-001.mp4")
+        group = {"item_key": "asset:400:tags", "asset_id": 400, "asset_path": "/x/EXM-001.mp4",
+                 "code": "EXM-001", "field": "tags"}
+        candidate = {"candidate_key": "original", "source": "dmm", "provider_id": "EXM-001",
+                     "value": ["OL", "足フェチ"], "source_tags_original": True, "confidence": 0.75}
+        with self.contract.database.write_transaction() as connection:
+            _apply_metadata_candidate(connection, group, candidate, "now", "review:dmm")
+            self.assertEqual({row[0] for row in connection.execute("SELECT tag FROM asset_tag WHERE asset_id=400")},
+                             {"OL", "足フェチ"})
+            self.assertEqual({row[0] for row in connection.execute(
+                "SELECT e.canonical_name FROM asset_entity ae JOIN entity e ON e.id=ae.entity_id "
+                "WHERE ae.asset_id=400 AND ae.role='tag' AND json_extract(ae.metadata_json,'$.source_tags_original')=1"
+            )}, {"OL", "足フェチ"})
+
     def test_old_damaged_official_candidate_cannot_win_over_readable_evidence(self):
         self._asset(400, 'EXM-001', 'EXM-001.mp4')
         self.write_metadata_rows([{'item_key':'EXM-001:title', 'code':'EXM-001',
@@ -899,7 +916,7 @@ class ReviewQueueTests(unittest.TestCase):
                 upsert_asset_entity(con, kind=kind, name=name, asset_id=97, role=role,
                                     source=source)
             con.execute("INSERT INTO asset_tag(asset_id,tag,confidence,source) "
-                        "VALUES(97,'演员:三浦沙綾',0.9,'r18:performer')")
+                        "VALUES(97,'performer:三浦沙綾',0.9,'r18:performer')")
             con.commit()
         finally:
             con.close()
@@ -917,12 +934,12 @@ class ReviewQueueTests(unittest.TestCase):
                 "SELECT ae.role, e.canonical_name FROM asset_entity ae "
                 "JOIN entity e ON e.id=ae.entity_id WHERE ae.asset_id=97")}
             flat = {row[0] for row in con.execute(
-                "SELECT tag FROM asset_tag WHERE asset_id=97 AND tag LIKE '演员:%'")}
+                "SELECT tag FROM asset_tag WHERE asset_id=97 AND tag LIKE 'performer:%'")}
         finally:
             con.close()
         self.assertEqual(linked, {("series", "美人CAのマゾ性癖"), ("performer", "永沢咲良"),
                                   ("performer", "手挂的人")})
-        self.assertEqual(flat, {"演员:永沢咲良"})
+        self.assertEqual(flat, {"performer:永沢咲良"})
 
     def test_a_stage_name_between_the_intro_and_the_age_lands(self):
         """MGS 的 `300NTK` 把介绍写在最前：`…/はな/20歳` 的艺名是年龄前那一段。"""
@@ -1245,6 +1262,50 @@ class ReviewQueueTests(unittest.TestCase):
             snapshot_root=Path(self.tmp.name) / "empty-snapshots")
         self.assertEqual(result["applied"], 0)
         self.assertEqual(self.queue_keys("metadata_fields"), ["NOPE"])
+
+    def test_an_official_page_spacing_family_and_given_names_lands_the_registered_performer(self):
+        """片商官网在姓与名之间留空格（`釈 アリス`），社区站写连着的：同一位，去掉空格对得上账本里的人就落库。"""
+        from peach.entities import normalize_entity_name
+        self._asset(127, "ABF-347", "ABF-347.mp4")
+        con = sqlite3.connect(self.db_path)
+        try:
+            con.execute("INSERT INTO entity(id,kind,canonical_name,normalized_name,created_at,updated_at)"
+                        " VALUES(901,'performer','釈アリス',?,'x','x')", (normalize_entity_name("釈アリス"),))
+            con.commit()
+        finally:
+            con.close()
+        self.write_metadata_rows([
+            {"item_key": "SPACED", "field": "performers", "current": "", "code": "ABF-347",
+             "candidates": [{"source": "prestige", "value": [{"name": "釈 アリス"}], "display": "釈 アリス"},
+                            {"source": "javbus", "value": [{"name": "釈アリス"}], "display": "釈アリス"}]},
+        ])
+        self.assertEqual(self._auto_without_snapshots()["applied"], 1)
+        con = sqlite3.connect(self.db_path)
+        try:
+            landed = con.execute("SELECT entity_id FROM asset_entity WHERE asset_id=127 AND role='performer'").fetchall()
+        finally:
+            con.close()
+        self.assertEqual(landed, [(901,)])
+
+    def test_a_spaced_label_that_matches_nobody_still_goes_to_review(self):
+        """`看護師 さゆり` 去掉空格也对不上任何登记过的人：是称呼不是艺名，照旧交人工。"""
+        self._asset(128, "300MIUM-601", "300MIUM-601.mp4")
+        self.write_metadata_rows([
+            {"item_key": "LABEL", "field": "performers", "current": "", "code": "300MIUM-601",
+             "candidates": [{"source": "mgstage", "value": [{"name": "看護師 さゆり"}], "display": "看護師 さゆり"}]},
+        ])
+        self.assertEqual(self._auto_without_snapshots()["applied"], 0)
+        self.assertEqual(self.queue_keys("metadata_fields"), ["LABEL"])
+
+    def test_a_western_stage_name_with_a_space_lands(self):
+        """欧美演员的艺名本来就带空格，两家一致就落库。"""
+        self._asset(129, "WSA-001", "WSA-001.mp4")
+        self.write_metadata_rows([
+            {"item_key": "WEST", "field": "performers", "current": "", "code": "WSA-001",
+             "candidates": [{"source": "dmm", "value": [{"name": "Tiny Lu"}], "display": "Tiny Lu"},
+                            {"source": "r18dev", "value": [{"name": "Tiny Lu"}], "display": "Tiny Lu"}]},
+        ])
+        self.assertEqual(self._auto_without_snapshots()["applied"], 1)
 
     def _fc2_performer_row(self, key, code, *candidates):
         """一行 FC2 出演者：`candidates` 是 `(来源, 名字)`，名字用顿号分隔多位。"""
@@ -1729,7 +1790,7 @@ class ReviewQueueTests(unittest.TestCase):
             self.assertEqual(revert.main([
                 "--db", self.db_path, "--logo-root", str(self.logo_root),
                 "--source", "javinizer:r18dev:tag"]), 0)
-        self.assertIn("'标签': 0", printed.getvalue())
+        self.assertIn("'tags': 0", printed.getvalue())
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(revert.main([
                 "--db", self.db_path, "--logo-root", str(self.logo_root),
@@ -1791,7 +1852,7 @@ class ReviewQueueTests(unittest.TestCase):
                 "--source", "adr-0079-fc2-descriptive-performer"]
         with contextlib.redirect_stdout(io.StringIO()) as printed:
             self.assertEqual(revert.main(base), 0)
-        self.assertIn("'否决': 1", printed.getvalue())
+        self.assertIn("'rejections': 1", printed.getvalue())
         self.assertEqual(self._decision("AUTO")[0], "rejected", "只列计划时不动数据库")
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(revert.main(
@@ -3035,7 +3096,7 @@ class ReviewQueueTests(unittest.TestCase):
         ).fetchall(), [("performer", "木村さん", "performer")])
         self.assertEqual(con.execute(
             "SELECT tag FROM asset_tag WHERE asset_id=1 AND source='javinizer:r18dev:performer'"
-        ).fetchall(), [("演员:木村さん",)])
+        ).fetchall(), [("performer:木村さん",)])
         self.assertEqual(con.execute(
             "SELECT provider,external_id FROM entity_external_ref"
         ).fetchall(), [("r18dev", "7")])
@@ -3184,7 +3245,7 @@ class ReviewQueueTests(unittest.TestCase):
             'field':'title','field_label':'标题','current_value':'','candidates_json':json.dumps([candidate]),
             'source_count':'1','status':'candidate','size_gb':'1','videos':'1','fetched_at':'now'}])
         self.assertEqual(self._auto()['applied'], 0)
-        with self.assertRaisesRegex(ValueError, '原文证据未取得'):
+        with self.assertRaisesRegex(ValueError, '缺少 r18 标题原文证据'):
             rm_review.w_review_decision(self.contract, {'category':'metadata_fields','item_key':'PCH-890:title',
                 'candidate_key':candidate['candidate_key'],'status':'approved'})
         with contextlib.closing(sqlite3.connect(self.db_path)) as connection:
@@ -3325,7 +3386,7 @@ class ReviewQueueTests(unittest.TestCase):
             connection.execute("UPDATE asset SET disposal='trash' WHERE id=3")
         connection.close()
         self._csv("babepedia-candidates.csv", ["entity_id", "creator", "videos", "verdict"],
-                  [{"entity_id": "1", "creator": "ukiru", "videos": "2", "verdict": "命中"}])
+                  [{"entity_id": "1", "creator": "ukiru", "videos": "2", "verdict": "matched"}])
         row = rm_review.q_review(self.contract)["sections"]["western_identity"][0]
         self.assertEqual([asset["id"] for asset in row["preview_assets"]], [1, 2])
         with sqlite3.connect(self.db_path) as connection:
@@ -3336,33 +3397,48 @@ class ReviewQueueTests(unittest.TestCase):
 
     def test_settled_western_identity_rows_stay_out_of_the_queue(self):
         # 168 条里 143 条是「确认无档案」，站上确实没有这个人，没有可判断的东西。
+        # 旧版候选表写的中文取值照样认。
         fields = ["entity_id", "creator", "videos", "verdict", "matched_variant",
                   "babepedia_name", "token_overlap", "portrait_url", "profile_url"]
-        self._csv("babepedia-candidates.csv", fields, [
-            {"entity_id": "1", "creator": "ruth_lee", "videos": "336", "verdict": "命中",
-             "matched_variant": "ruth_lee", "babepedia_name": "Ruth Lee",
-             "token_overlap": "1.0", "portrait_url": "https://x/p.jpg", "profile_url": ""},
-            {"entity_id": "2", "creator": "minhie", "videos": "17", "verdict": "需人工确认",
-             "matched_variant": "minhie", "babepedia_name": "Aryminh",
-             "token_overlap": "0.0", "portrait_url": "", "profile_url": ""},
-            {"entity_id": "3", "creator": "luckydog22", "videos": "496",
-             "verdict": "确认无档案", "matched_variant": "", "babepedia_name": "",
-             "token_overlap": "0.0", "portrait_url": "", "profile_url": ""},
-        ])
-        rows = rm_review.q_review(self.contract)["sections"]["western_identity"]
-        self.assertEqual({r["creator"] for r in rows}, {"ruth_lee", "minhie"})
+        for verdicts in (("matched", "needs-review", "no-profile"), ("命中", "需人工确认", "确认无档案")):
+            with self.subTest(verdicts=verdicts):
+                self._csv("babepedia-candidates.csv", fields, [
+                    {"entity_id": "1", "creator": "ruth_lee", "videos": "336", "verdict": verdicts[0],
+                     "matched_variant": "ruth_lee", "babepedia_name": "Ruth Lee",
+                     "token_overlap": "1.0", "portrait_url": "https://x/p.jpg", "profile_url": ""},
+                    {"entity_id": "2", "creator": "minhie", "videos": "17", "verdict": verdicts[1],
+                     "matched_variant": "minhie", "babepedia_name": "Aryminh",
+                     "token_overlap": "0.0", "portrait_url": "", "profile_url": ""},
+                    {"entity_id": "3", "creator": "luckydog22", "videos": "496",
+                     "verdict": verdicts[2], "matched_variant": "", "babepedia_name": "",
+                     "token_overlap": "0.0", "portrait_url": "", "profile_url": ""},
+                ])
+                self.contract.cache_bust()
+                rows = rm_review.q_review(self.contract)["sections"]["western_identity"]
+                self.assertEqual({r["creator"] for r in rows}, {"ruth_lee", "minhie"})
 
     def test_western_identity_rows_carry_a_readable_evidence_line(self):
         fields = ["entity_id", "creator", "videos", "verdict", "matched_variant",
                   "babepedia_name", "token_overlap", "portrait_url"]
         self._csv("babepedia-candidates.csv", fields, [
-            {"entity_id": "1", "creator": "SexySaffron", "videos": "357", "verdict": "命中",
+            {"entity_id": "1", "creator": "SexySaffron", "videos": "357", "verdict": "matched",
              "matched_variant": "Sexy Saffron", "babepedia_name": "Saffron Bacchus",
              "token_overlap": "0.33", "portrait_url": "https://x/s.jpg"}])
         row = rm_review.q_review(self.contract)["sections"]["western_identity"][0]
-        self.assertIn("Saffron Bacchus", row["reason"])
+        self.assertIn("命中 → Saffron Bacchus", row["reason"])
         self.assertIn("写法 Sexy Saffron", row["reason"], "别名跳转必须写明用了哪个写法")
         self.assertEqual(row["preview_url"], "https://x/s.jpg")
+        first = row["reason_parts"][0]
+        self.assertEqual(interface_text.text(f"server:{first['code']}", first["params"], language="en"),
+                         "Matched → Saffron Bacchus (spelled Sexy Saffron)")
+
+    def test_a_legacy_chinese_western_verdict_reads_in_english(self):
+        self._csv("babepedia-candidates.csv", ["entity_id", "creator", "videos", "verdict", "babepedia_name"],
+                  [{"entity_id": "1", "creator": "Aryminh", "videos": "3", "verdict": "需人工确认",
+                    "babepedia_name": "Aryminh"}])
+        first = rm_review.q_review(self.contract)["sections"]["western_identity"][0]["reason_parts"][0]
+        self.assertEqual(interface_text.text(f"server:{first['code']}", first["params"], language="en"),
+                         "Needs review → Aryminh")
 
     def test_review_rows_say_up_front_whether_the_face_can_be_fetched(self):
         """复核卡片那张脸和别处一样先问再出图，只是这里没有代表作可退。
@@ -3374,7 +3450,7 @@ class ReviewQueueTests(unittest.TestCase):
         self._csv("babepedia-candidates.csv",
                   ["entity_id", "creator", "videos", "verdict", "matched_variant",
                    "babepedia_name", "token_overlap", "portrait_url"],
-                  [{"entity_id": "1", "creator": "ukiru", "videos": "3", "verdict": "命中",
+                  [{"entity_id": "1", "creator": "ukiru", "videos": "3", "verdict": "matched",
                     "matched_variant": "ukiru", "babepedia_name": "Ukiru",
                     "token_overlap": "1.0", "portrait_url": ""}])
         self.write_candidates("creator-tags-candidate-20260818.csv", [
@@ -3590,7 +3666,7 @@ class ReviewQueueTests(unittest.TestCase):
             (101, "18歳Eカップ彼氏持ち美女.mp4", r"A:\Pack From Shared\pen\banbi_555\18歳.mp4")])
         rows = rm_review.q_review(self.contract)["sections"]["code_creators"]
         self.assertEqual([row["item_key"] for row in rows], ["6869"])
-        self.assertEqual(rows[0]["verdict"], "存疑")
+        self.assertEqual(rows[0]["verdict"], "unclear")
         self.assertIn("没有同番号文件", rows[0]["reason"])
 
     def test_a_cleaned_up_creator_leaves_the_queue_on_its_own(self):

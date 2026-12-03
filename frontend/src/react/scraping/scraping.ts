@@ -6,12 +6,14 @@
 import { apiGet } from '../../api';
 import { queryClient } from '../query';
 import { CUSTOM_SOURCES_KEY, fetchCustomSources } from './custom-source-data';
+import { codedText } from '../../core/server-text';
 import { t } from '../../i18n';
 
 export const SCRAPING_URL = '/api/scraping';
 export const SCRAPING_SETTINGS_URL = '/api/scraping/settings';
 export const SCRAPING_CHECK_URL = '/api/scraping/check';
 export const SCRAPING_CHECK_ALL_URL = '/api/scraping/check-all';
+export const JAVDB_BROWSER_LOGIN_URL = '/api/scraping/javdb-browser-login';
 export const SCRAPING_COVER_URL = '/api/scraping/cover';
 export const AMANE_BRIDGE_URL = '/api/scraping/amane-bridge';
 export const AMANE_BRIDGE_CHECK_URL = '/api/scraping/amane-bridge/check';
@@ -30,25 +32,41 @@ export const AMANE_BRIDGE_KEY = ['scraping', 'amane-bridge'] as const;
 export interface Source {
   source: string;
   label: string;
+  /** 「片商官网」那样有译文的来源名带 code，其余是站方原名。 */
+  label_code?: string;
   login: string;
   accepts_cookie: boolean;
+  accepts_api_key?: boolean;
+  browser_login?: boolean;
   network: string;
   cookie_saved: boolean;
+  api_key_saved?: boolean;
   /** 这台机器上这个来源的请求由本机浏览器发、验证由它自己过（ADR-0065）；为真时不需要 Cookie。 */
   browser: boolean;
   cooldown_until?: number | null;
 }
 
+/** 后台采集浏览器的模式：`window` 窗口留在屏幕外、验证可人工点；`headless` 不创建窗口、过不了就冷却。 */
+export type BrowserMode = 'window' | 'headless';
+
 export interface ScrapingData {
   sources: Source[];
+  browser_mode?: BrowserMode;
+  browser_available?: boolean;
 }
 
-/** 一次连接检查的一项结果：来源页面，以及部分来源另有的高清图片地址。 */
+/** 来源页面、图片 CDN、作品样本或已保存的登录会话。 */
 export interface Check {
+  target?: 'page' | 'cdn' | 'lookup' | 'session';
   label: string;
+  label_code?: string;
   ok: boolean;
+  /** `unchecked`：这一跳没发请求（来源没有固定的图片主机），不是连接失败。 */
+  kind?: string;
   status?: number;
   message?: string;
+  message_code?: string;
+  message_params?: Record<string, unknown>;
   width?: number;
   height?: number;
   reason?: string;
@@ -63,12 +81,14 @@ export type CheckOutcome = 'ok' | 'auth' | 'http' | 'cooldown' | 'network' | 'sk
 export interface ReportedCheck extends Check {
   outcome: CheckOutcome;
   outcome_label: string;
+  outcome_label_code?: string;
 }
 
 /** 全部检查里的一个来源。 */
 export interface SourceReport {
   source: string;
   label: string;
+  label_code?: string;
   results: ReportedCheck[];
 }
 
@@ -115,7 +135,7 @@ export interface AmaneBridge {
   installed: boolean;
   installed_version: string;
   python: string;
-  sites: { source: string; label: string }[];
+  sites: { source: string; label: string; label_code?: string }[];
   job: CoverJob;
 }
 
@@ -144,10 +164,12 @@ export async function prefetchScraping(signal: AbortSignal): Promise<void> {
  *
  * 结果里的 `label` 是这一跳查的是什么；只有一跳时它就是来源页面本身，句子里不必再说一遍。 */
 export function checkText(check: Check, sourceLabel: string): string {
-  // i18n-exempt: 服务端给的检查项名，按原值判断
-  const target = check.label === '来源页面' ? sourceLabel : t('manage:connectionCheck.hdImages', { source: sourceLabel });
-  return t(check.ok ? 'manage:connectionCheck.reachableTarget' : 'manage:connectionCheck.unreachableTarget', { target })
+  if (check.target === 'lookup' || check.target === 'session') return codedText(check, 'message');
+  const target = check.target === 'cdn' ? t('manage:connectionCheck.hdImages', { source: sourceLabel }) : sourceLabel;
+  const verdict = check.kind === 'unchecked' ? 'manage:connectionCheck.uncheckedTarget'
+    : check.ok ? 'manage:connectionCheck.reachableTarget' : 'manage:connectionCheck.unreachableTarget';
+  return t(verdict, { target })
     + (check.width ? ` · ${check.width} × ${check.height}` : '')
     + (check.elapsed_s !== undefined ? t('manage:connectionCheck.secondsSuffix', { seconds: check.elapsed_s.toFixed(2) }) : '')
-    + (check.message ? t('manage:connectionCheck.messageSuffix', { message: check.message }) : '');
+    + (check.message ? t('manage:connectionCheck.messageSuffix', { message: codedText(check, 'message') }) : '');
 }

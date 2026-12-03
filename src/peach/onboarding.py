@@ -28,7 +28,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path, PureWindowsPath
 
-from . import auth, certs, interface_text, settings_file
+from . import auth, certs, interface_text, listening, settings_file
 from .migrations import upgrade
 from .platform import is_windows_path
 from .settings_file import PeachConfig
@@ -60,11 +60,18 @@ HOST_OPTIONS = (("1", "labels.onboarding.hostOption.thisDevice"), ("2", "labels.
 
 _DNS_LABEL = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 _HOST_CHOICES = {
-    "1": LOOPBACK_HOST, "本机": LOOPBACK_HOST, LOOPBACK_HOST: LOOPBACK_HOST,
-    "2": LAN_HOST, "局域网": LAN_HOST, LAN_HOST: LAN_HOST,
+    "1": LOOPBACK_HOST, LOOPBACK_HOST: LOOPBACK_HOST,
+    "2": LAN_HOST, LAN_HOST: LAN_HOST,
 }
-_YES = {"", "y", "yes", "是"}
-_NO = {"n", "no", "否"}
+_YES = {"", "y", "yes"}
+_NO = {"n", "no"}
+
+
+def _answers(name: str) -> set[str]:
+    """问答接受的一个简写（`labels.onboarding.answer.<名字>`）：中文与命令行语言里的写法都认。"""
+    code = f"server:labels.onboarding.answer.{name}"
+    return {interface_text.text(code, None, language).strip().lower()
+            for language in (interface_text.SOURCE_LANGUAGE, interface_text.local_language())}
 
 
 def _label(code: str, params: dict | None = None, language: str | None = None) -> str:
@@ -195,10 +202,13 @@ def more_media_dir_validator(
 
 def validate_host(raw: str) -> str:
     key = raw.strip().lower()
-    try:
+    if key in _HOST_CHOICES:
         return _HOST_CHOICES[key]
-    except KeyError:
-        raise UserValueError("errors.onboarding.hostChoice") from None
+    if key in _answers("thisDevice"):
+        return LOOPBACK_HOST
+    if key in _answers("lan"):
+        return LAN_HOST
+    raise UserValueError("errors.onboarding.hostChoice")
 
 
 def validate_port(raw: str) -> int:
@@ -209,13 +219,21 @@ def validate_port(raw: str) -> int:
 
 
 def check_available_port(port: int, current: int) -> None:
+    """局域网模式双栈监听，IPv4 与 IPv6 回环上的占用都算。系统没有 IPv6 时只查 IPv4。"""
     if port == current:
         return
-    try:
-        with socket.socket() as candidate:
-            candidate.bind(("127.0.0.1", port))
-    except OSError as exc:
-        raise UserValueError("errors.onboarding.portInUse") from exc
+    for family, address in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        try:
+            candidate = socket.socket(family, socket.SOCK_STREAM)
+        except OSError:
+            continue
+        try:
+            with candidate:
+                candidate.bind((address, port))
+        except OSError as exc:
+            if listening.ipv6_unavailable(exc):
+                continue
+            raise UserValueError("errors.onboarding.portInUse") from exc
 
 
 def validate_mdns_name(raw: str) -> str:
@@ -227,9 +245,9 @@ def validate_mdns_name(raw: str) -> str:
 
 def validate_yes_no(raw: str) -> bool:
     key = raw.strip().lower()
-    if key in _YES:
+    if key in _YES or key in _answers("yes"):
         return True
-    if key in _NO:
+    if key in _NO or key in _answers("no"):
         return False
     raise UserValueError("errors.onboarding.yesNo")
 

@@ -53,7 +53,7 @@ describe('口味浏览器来源', () => {
       await sources.getByRole('button', { name: '启用 Aside', exact: true }).click();
       await sources.getByRole('button', { name: '停止读取 Aside', exact: true }).waitFor();
       await sources.getByRole('button', { name: '删除 Aside', exact: true }).click();
-      await page.getByRole('alertdialog', { name: '删除 Aside', exact: true }).getByRole('button', { name: '删除浏览器来源', exact: true }).click();
+      await page.getByRole('alertdialog', { name: '删除 Aside', exact: true }).getByRole('button', { name: '按住删除浏览器来源', exact: true }).press('Enter', { delay: 2100 });
       await sources.getByRole('button', { name: '停止读取 Aside', exact: true }).waitFor({ state: 'hidden' });
       assert.equal(await sources.getByRole('button', { name: '停止读取 Aside', exact: true }).count(), 0);
       assert.deepEqual(requests, ['add', 'disable', 'enable', 'delete_browser']);
@@ -85,6 +85,14 @@ describe('口味浏览器来源', () => {
         await route.fulfill({ json: { removed: 1284, dashboard: data() } });
       });
       await page.reload(); await settle(page);
+      const tabs = page.getByRole('tab', { name: '浏览器记录', exact: true }).locator('..');
+      const drop = page.getByRole('group', { name: '导入历史文件', exact: true });
+      const range = page.getByRole('button', { name: /全部时间/ }).first();
+      const controls = await Promise.all([tabs, range, drop].map(control => control.boundingBox()));
+      const [track] = controls;
+      assert.ok(track && controls.every(control => control?.height === track.height));
+      if (!viewport.mobile) assert.ok(controls.every(control => control?.y === track.y));
+      await page.getByText('暂无浏览线索', { exact: true }).waitFor();
       await page.getByRole('button', { name: '更多取得浏览记录的方式', exact: true }).click();
       const chooser = page.waitForEvent('filechooser');
       await page.getByRole('button', { name: '导入书签文件', exact: true }).click();
@@ -101,7 +109,7 @@ describe('口味浏览器来源', () => {
       await page.screenshot({ path: `../build/taste-bookmarks-${viewport.name}.png` });
       await page.getByRole('button', { name: '移除 Chrome 与 Firefox 收藏的创作者与作品书签.html', exact: true }).click();
       await page.getByRole('dialog', { name: '移除口味数据源', exact: true })
-        .getByRole('button', { name: '移除口味数据源', exact: true }).click();
+        .getByRole('button', { name: '按住移除口味数据源', exact: true }).press('Enter', { delay: 2100 });
       await page.getByText('还没有数据源', { exact: true }).waitFor();
       assert.deepEqual(problems, []);
     } finally { await page.context().close(); }

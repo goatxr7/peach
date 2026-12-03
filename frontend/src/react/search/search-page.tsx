@@ -9,14 +9,21 @@
  * 小封面键和最上面那排页签都放不进去。所以这里按遗留层那一套逐条照做：上下环绕着选、回车提交、
  * Escape 先关下拉再清字、空输入回车用占位里那个推荐词。 */
 import { useLayoutEffect, useReducer, useRef, type MouseEvent, type ReactNode } from 'react';
-import { avatarInner } from '@peach/card-art';
+import { createPortal } from 'react-dom';
+import { VisuallyHidden } from 'react-aria-components';
+import { ButtonLink } from '@/components/base/buttons/button';
+import { LinkButton } from '@/components/base/buttons/link-button';
+import { avatarInner, cardIdentity, entityAvatar } from '@peach/card-art';
 
-import { apiGet, apiSend } from '../../api';
+import { apiGet, apiSend, errorMessage } from '../../api';
 import { entityDisplayName } from '../../core/entity-names';
 import { useEntityNames } from '../use-entity-names';
 import { TabCount } from '../components/board-tabs';
 import { PillTabList } from '../components/pill-tabs';
 import { composingKey } from '../components/ime';
+import { identityParts } from '../components/media-card';
+import { Note } from '../components/note';
+import { spriteGlyph } from '../components/sprite-glyph';
 import {
   menuModel, nextPage, shufflePicks, SUGGEST_DEBOUNCE, SUGGEST_EACH, SUGGEST_ONE_KIND, SUGGEST_PROFILE_KINDS, SUGGEST_RIGHT_KINDS, fold,
   type MenuModel, type MenuSection, type SearchApi, type SearchOption, type SearchProps, type SuggestCard,
@@ -24,9 +31,12 @@ import {
 } from './search';
 import { t as tr } from '../../i18n';
 
+const AssistantIcon = spriteGlyph('bot-orb');
+
 interface Store {
   dismissed: boolean;
   history: string[];
+  historyRemovalError: string;
   pool: string[];
   poolRequest: number;
   /** 推荐栏一起带回的推荐词：还没聚焦、按筛选核过的 `pool` 还没取时，占位里轮换它。 */
@@ -65,7 +75,7 @@ interface Store {
 
 const emptyStore = (): Store => ({
   dismissed: false, history: [], pool: [], poolRequest: 0, words: [], recommendations: [], nextRecommendations: null, recommendationsFilling: false, recommendationLoading: false, recommendationRequest: 0, cancelIdle: () => {}, shuffled: {}, cancelRoll: () => {}, query: '', picks: [], suggestFor: '', groups: [], tabs: [],
-  suggestRequest: 0, asked: '', timer: 0, kind: '', active: -1, reveal: false, rewind: false,
+  suggestRequest: 0, asked: '', timer: 0, kind: '', active: -1, reveal: false, rewind: false, historyRemovalError: '',
 });
 
 const modelOf = (s: Store): MenuModel => menuModel({
@@ -144,6 +154,14 @@ export function SearchPage(props: SearchProps) {
     };
   }, [op, s]);
 
+  const recommend = props.recommend !== false;
+  const recommendShown = useRef(recommend);
+  useLayoutEffect(() => {
+    if (recommendShown.current === recommend) return;
+    recommendShown.current = recommend;
+    op.setRecommend(recommend);
+  }, [op, recommend]);
+
   useLayoutEffect(() => {
     const menu = root.current?.closest<HTMLElement>('[data-search-menu]');
     if (s.rewind && menu) menu.scrollTop = 0;
@@ -153,10 +171,11 @@ export function SearchPage(props: SearchProps) {
   });
 
   const model = modelOf(s);
+  const highlighted = model.options[s.active];
   const limit = props.historyLimit;
   const option = (entry: SearchOption): ReactNode => (
     <Row key={`${entry.type}:${entry.value}:${entry.index}`} entry={entry} active={entry.index === s.active}
-      helpers={props.helpers} onPick={op.pick} onPeek={op.peek} onRemove={op.remove} />
+      helpers={props.helpers} onPick={op.pick} onPeek={op.peek} onRemove={op.remove} onOpenCredit={op.openCredit} onOpenPath={op.openPath} />
   );
   const link = (group: MenuSection) => group.href ? (
     <a href={group.href} onMouseDown={keep} onClick={event => {
@@ -187,11 +206,27 @@ export function SearchPage(props: SearchProps) {
       {right.length ? <div data-search-col="">{right.map(section)}</div> : null}
     </div>
   ) : null);
+  const aiPath = (text: string) => '/ai' + (text.trim() ? '?' + new URLSearchParams({ ask: text.trim() }) : '');
+  const aiMount = document.getElementById('aiSearchAction');
   return (
     <div ref={root} data-search-root="" data-search-recommendations={!s.query && s.recommendations.length ? '' : undefined} data-history-limit={limit}>
+      {aiMount ? createPortal(
+        <ButtonLink variant="secondary" size="small" leadingIcon={AssistantIcon} data-ai-button="entry"
+          href={aiPath(s.query)} onMouseDown={keep} onClick={event => {
+            if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+            event.preventDefault(); op.openPath(aiPath(props.input.value));
+          }}><span data-copy-key="catalog.libraryAssistant.title">{tr('catalog:libraryAssistant.title')}</span></ButtonLink>,
+        aiMount,
+      ) : null}
       {model.tabs ? <Tabs tabs={model.tabs} kind={s.kind} onPick={op.pickKind} wire={props.helpers.wireScroller} /> : null}
+      {s.historyRemovalError ? <Note className="mx-2 my-2" tone="error" title={<span data-copy-key="catalog.searchSuggest.removeHistoryFailed">{tr('catalog:searchSuggest.removeHistoryFailed')}</span>}>
+        {s.historyRemovalError}
+      </Note> : null}
       {model.recent ? section(model.recent) : null}
       {columns(model.left, model.right)}
+      <VisuallyHidden role="status" aria-atomic="true">
+        {highlighted?.type === 'more' ? tr('catalog:searchSuggest.viewAllVideos', { count: highlighted.total }) : highlighted?.value}
+      </VisuallyHidden>
       {model.empty ? <p data-search-empty="" role="status">{tr('catalog:searchSuggest.noResults')}</p> : null}
     </div>
   );
@@ -199,9 +234,15 @@ export function SearchPage(props: SearchProps) {
 
 /** 备好的下一批先把封面和头像拉进浏览器缓存：换上去的那一刻图是现成的，不先空一下灰格。 */
 function preloadImages(groups: SuggestGroup[], helpers: SearchProps['helpers']): void {
-  const html = groups.flatMap(group => group.items.flatMap(item => [
-    item.card ? helpers.coverHtml(item.card) : '', item.avatarHtml || '', item.whoAvatarHtml || '',
-  ])).join('');
+  const html = groups.flatMap(group => group.items.flatMap(item => {
+    const images = [item.card ? helpers.coverHtml(item.card) : '', item.avatarHtml || '', item.whoAvatarHtml || ''];
+    if (item.identity) {
+      const { kind, name, performers, refs } = cardIdentity(item.identity);
+      if (kind === 'performer') images.push(...performers.slice(0, 5).map((person, index) => entityAvatar(person, refs[index], kind)));
+      if (kind === 'creator') images.push(entityAvatar(name, item.identity.creator_entity, kind));
+    }
+    return images;
+  })).join('');
   const template = document.createElement('template');
   template.innerHTML = html;
   for (const image of template.content.querySelectorAll('img')) {
@@ -232,6 +273,8 @@ function placeholders(group: MenuSection): ReactNode[] {
 function createOps(props: () => SearchProps, s: Store, menu: () => HTMLElement | null, bump: () => void) {
   const input = () => props().input;
   const focused = () => document.activeElement === input();
+  /** 设置里「空搜索时显示推荐」开着：关掉时推荐栏、推荐词、空闲预取与占位轮换全停，只剩搜索记录。 */
+  const recommending = () => props().recommend !== false;
   const readHistory = () => s.history.slice(0, props().historyLimit);
   const writeHistory = (list: string[]) => { s.history = list.slice(0, props().historyLimit) };
 
@@ -268,13 +311,14 @@ function createOps(props: () => SearchProps, s: Store, menu: () => HTMLElement |
     const field = input();
     // 聚焦过就用按当前筛选核过命中的词池；还没聚焦时用推荐栏一起带回的那份词。
     const words = s.pool.length ? s.pool : s.words;
-    if (document.hidden || focused() || field.value || words.length < 2) return;
+    if (!recommending() || document.hidden || focused() || field.value || words.length < 2) return;
     const choices = words.filter(name => name !== field.dataset.suggestion);
     suggest(choices[Math.floor(Math.random() * choices.length)]!);
   };
   const loadPool = async () => {
     const request = ++s.poolRequest;
     s.pool = [];
+    if (!recommending()) return;
     try {
       const names = await props().helpers.pool();
       if (request !== s.poolRequest) return;
@@ -290,7 +334,7 @@ function createOps(props: () => SearchProps, s: Store, menu: () => HTMLElement |
      下一次打开要换上的那份，开着的栏不动。还没有占位词时顺手用这一份带回的词。 */
   const loadRecommendations = () => {
     const helpers = props().helpers;
-    if (!helpers.recommendations || s.recommendationLoading) return;
+    if (!recommending() || !helpers.recommendations || s.recommendationLoading) return;
     s.recommendationLoading = true;
     const request = s.recommendationRequest;
     const take = ({ groups, words }: Recommendations) => {
@@ -321,7 +365,7 @@ function createOps(props: () => SearchProps, s: Store, menu: () => HTMLElement |
    *  下一份不在打开时取：那时人正要打字，推荐请求会和按字补全抢服务端。 */
   const openRecommendations = () => {
     const helpers = props().helpers;
-    if (!helpers.recommendations) return;
+    if (!recommending() || !helpers.recommendations) return;
     if (s.nextRecommendations) {
       s.recommendations = s.nextRecommendations;
       s.nextRecommendations = null;
@@ -335,6 +379,7 @@ function createOps(props: () => SearchProps, s: Store, menu: () => HTMLElement |
   /** 空闲时备好下一份：下次打开直接换上。收起往往紧跟着打开详情，不跟它抢请求。 */
   const prefetch = () => {
     s.cancelIdle();
+    if (!recommending()) return;
     s.cancelIdle = whenIdle(() => { if (!s.nextRecommendations) loadRecommendations() });
   };
   /** 挂上之后：空闲时取好推荐，占位推荐词随它一起带回。按当前筛选核过命中的词池要十几个请求，
@@ -382,7 +427,7 @@ function createOps(props: () => SearchProps, s: Store, menu: () => HTMLElement |
   const paint = () => {
     if (s.dismissed) return;
     s.query = input().value.trim();
-    s.picks = s.query ? [] : shufflePicks(s.pool, readHistory());
+    s.picks = s.query || !recommending() ? [] : shufflePicks(s.pool, readHistory());
     s.active = -1;
     const el = menu();
     if (el) {
@@ -417,7 +462,8 @@ function createOps(props: () => SearchProps, s: Store, menu: () => HTMLElement |
   const move = (step: number) => {
     const list = options();
     if (!list.length) return false;
-    s.active = (s.active + step + list.length) % list.length;
+    const start = s.active < 0 ? (step > 0 ? -1 : 0) : s.active;
+    s.active = (start + step + list.length) % list.length;
     s.reveal = true;
     bump();
     return true;
@@ -457,8 +503,17 @@ function createOps(props: () => SearchProps, s: Store, menu: () => HTMLElement |
   const openPath = (path: string) => { close(); input().blur(); props().actions.openPath?.(path) };
   const pick = (entry: SearchOption) => { close(); choose(entry) };
   const peek = (card: SuggestCard) => { close(); input().blur(); props().actions.openItem(card.id) };
+  const openCredit = (kind: string, name: string) => { close(); openEntity(kind, name) };
   const remove = async (value: string) => {
-    await apiSend('/api/search-history', { operation: 'remove', query: value }).catch(() => null);
+    s.historyRemovalError = '';
+    bump();
+    try {
+      await apiSend('/api/search-history', { operation: 'remove', query: value });
+    } catch (error) {
+      s.historyRemovalError = errorMessage(error);
+      bump();
+      return;
+    }
     writeHistory(readHistory().filter((row) => fold(row) !== fold(value)));
     // 行没了，键盘选中的下标就指不回同一项，归零重来。推荐不重洗：删一条记录却换了一批推荐，看着像列表自己跳了。
     s.active = -1;
@@ -517,7 +572,24 @@ function createOps(props: () => SearchProps, s: Store, menu: () => HTMLElement |
     void loadHistory().then(reveal);
     void loadPool().then(reveal);
   };
-  return { input: onInput, key, focus, close, pick, peek, remove, pickKind, openPath, prefetch, warm, reshuffle, rotatePlaceholder };
+  /** 设置里切了「空搜索时显示推荐」。关掉：撤掉在途与排着的取数，丢掉手上的推荐和词，占位字回默认那一句，
+   *  开着的下拉栏当场只剩搜索记录。打开：照挂上时那样空闲时预取。 */
+  const setRecommend = (on: boolean) => {
+    if (on) { prefetch(); return }
+    s.cancelIdle();
+    s.recommendationRequest++;
+    s.poolRequest++;
+    s.recommendations = [];
+    s.nextRecommendations = null;
+    s.recommendationsFilling = false;
+    s.pool = [];
+    s.words = [];
+    s.picks = [];
+    if (input().dataset.suggestion) suggest('');
+    if (isOpen()) paint();
+    else bump();
+  };
+  return { input: onInput, key, focus, close, pick, peek, openCredit, remove, pickKind, openPath, prefetch, warm, reshuffle, rotatePlaceholder, setRecommend };
 }
 
 function Tabs({ tabs, kind, onPick, wire }: {
@@ -544,9 +616,10 @@ function Tabs({ tabs, kind, onPick, wire }: {
 
 const keep = (event: MouseEvent) => event.preventDefault();
 
-function Row({ entry, active, helpers, onPick, onPeek, onRemove }: {
+function Row({ entry, active, helpers, onPick, onPeek, onRemove, onOpenCredit, onOpenPath }: {
   entry: SearchOption; active: boolean; helpers: SearchProps['helpers'];
   onPick(entry: SearchOption): void; onPeek(card: SuggestCard): void; onRemove(value: string): Promise<void>;
+  onOpenCredit(kind: string, name: string): void; onOpenPath(path: string): void;
 }) {
   useEntityNames();
   const shared = {
@@ -585,14 +658,51 @@ function Row({ entry, active, helpers, onPick, onPeek, onRemove }: {
   if (['asset', 'jav', 'post', 'photo', 'release'].includes(kind)) {
     /* 作品点开是详情，不是一个搜索词：整句标题填回搜索框，下一次搜索会因为其中任何一个字符对不上
        而落空。 */
-    const byline = [item.who, item.code ? item.title : ''].filter(Boolean).join(' · ');
+    const title = item.code ? item.title : '';
+    const identity = item.identity;
+    const credit = identity && cardIdentity(identity);
+    let byline: ReactNode;
+    if (identity && credit?.kind && item.id != null) {
+      const { avatar, who } = identityParts({ ...identity, id: item.id });
+      byline = <div data-search-credit="" onClick={event => {
+        const person = (event.target as Element).closest<HTMLElement>('[data-entity-kind][data-entity-name]');
+        if (!person) return;
+        event.stopPropagation();
+        onOpenCredit(person.dataset.entityKind!, person.dataset.entityName!);
+      }}>{avatar}{who}</div>;
+    } else if (item.followMedia && item.who) {
+      const authorHref = item.authorHref;
+      const label = <>
+        {item.whoAvatarHtml && <span data-search-by="" aria-hidden="true" dangerouslySetInnerHTML={{ __html: item.whoAvatarHtml }} />}
+        <span>{item.who}</span>
+      </>;
+      byline = <div data-search-credit="">
+        {authorHref ? <a href={authorHref} data-search-author="" data-inline-action="" onClick={event => {
+          event.stopPropagation();
+          if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          onOpenPath(authorHref);
+        }}>{label}</a> : <span data-search-author="">{label}</span>}
+      </div>;
+    }
+    if (byline) {
+      return (
+        <div data-search-option="work" data-open-item={kind === 'asset' ? item.id : undefined} {...shared} onMouseDown={keep}>
+          <Cover card={item.card} helpers={helpers} />
+          <div data-search-meta="">
+            <LinkButton variant="secondary" data-search-name="" data-search-work-title="" title={title || undefined}>
+              {item.value}
+            </LinkButton>
+            {byline}
+          </div>
+        </div>
+      );
+    }
     return (
       <button type="button" data-search-option="work" data-open-item={kind === 'asset' ? item.id : undefined} {...shared} onMouseDown={keep}>
         <Cover card={item.card} helpers={helpers} />
-        <span data-search-meta=""><span data-search-name=""><span>{item.value}</span></span>
-          <span data-search-sub="">{item.whoAvatarHtml && byline
-            ? <span data-search-by="" aria-hidden="true" dangerouslySetInnerHTML={{ __html: item.whoAvatarHtml }} /> : null}
-            {byline}</span></span>
+        <span data-search-meta=""><span data-search-name="" title={title || undefined}><span>{item.value}</span></span>
+          <span data-search-sub="">{item.who || title}</span></span>
       </button>
     );
   }

@@ -7,14 +7,21 @@
 import { appSettingsStore } from '@peach/appearance';
 import type { CoverState } from '@peach/card-art';
 import { api } from '@peach/legacy/core';
+import { apiSend } from '../../api';
 
+import { withBackoff } from '../../polling';
 import { queryClient } from '../query';
+import { invalidateWants } from '../wants/wants';
+import type { CastPerson } from '../components/cast-popover';
 
 /** `/api/feeds/discoveries` 的回话：条目与最近一轮取封面断在连接上的部数。 */
 export interface FeedDiscoveries { items?: FeedNewItem[]; cover_network?: number; error?: string }
 
 /** 一行里的一部：判有没有、哪几部的封面还在排队（这一行的一键插队只管这几部）。 */
-export interface FeedNewItem { id: number; code?: string; has_cover?: boolean; cover_url?: string | null; cover_state?: CoverState | null }
+export interface FeedNewItem {
+  id: number; code?: string; has_cover?: boolean; cover_url?: string | null; cover_state?: CoverState | null;
+  performers?: string; performer_refs?: CastPerson[];
+}
 
 /** 新作那一行取回来的样子：条目与壳拼好的整段 HTML。 */
 export interface FeedNew {
@@ -25,6 +32,12 @@ export interface FeedNew {
 
 /** 壳拼的整段 HTML：连不上图片主机时的 Note 与一排卡（`feedNewCardHtml`）。 */
 export type FeedRowHtml = (data: FeedDiscoveries | null, allHref?: string) => string;
+
+/** 有封面还在取时多久重取这一行。一张图取回来要几秒，更密只是重复读到同一份。 */
+export const FEED_COVER_POLL_MS = 5000;
+
+/** 有封面还在取时五秒一次，取完就停；读失败按 4、8、16、30 秒退避。 */
+export const feedNewInterval = withBackoff<FeedNew>((data) => (data?.fetching ? FEED_COVER_POLL_MS : false));
 
 /** 资料页那一行用实体 id，首页那一行不分人。 */
 export const feedNewKey = (entityId: number | null) => ['feed-new', entityId ?? 'home'] as const;
@@ -47,7 +60,7 @@ export const feedNewOptions = (entityId: number | null, rowHtml: FeedRowHtml) =>
   queryKey: feedNewKey(entityId),
   queryFn: () => fetchFeedNew(entityId, rowHtml),
   staleTime: Infinity,
-  refetchInterval: (query: { state: { data?: FeedNew } }) => query.state.data?.fetching ? 2000 : false,
+  refetchInterval: feedNewInterval,
 });
 
 /** 卡上那三颗键（想要、不想看、标为已看过）。都是标记，写失败了卡片照样换样子：这一行下次取数时
@@ -55,6 +68,16 @@ export const feedNewOptions = (entityId: number | null, rowHtml: FeedRowHtml) =>
 export const postFeedAction = (feedId: number, action: string): Promise<void> =>
   (api('/api/feeds/discovery', { method: 'POST', body: JSON.stringify({ action, ids: [feedId] }) }) as Promise<unknown>)
     .then(() => undefined, () => undefined);
+
+export async function applyFeedBatch(action: string, ids: readonly number[]): Promise<void> {
+  await apiSend('/api/feeds/discovery', { action, ids });
+  await Promise.all([
+    queryClient.invalidateQueries({ queryKey: ['feed-new'] }),
+    queryClient.invalidateQueries({ queryKey: ['jav-releases'] }),
+    queryClient.invalidateQueries({ queryKey: ['jav-discoveries'] }),
+    invalidateWants(),
+  ]);
+}
 
 /** 首页那一行（`feed-new` island）。宿主是 `index.html` 里那块常驻的 `#feedNew`：岛的根挂在它
  *  里面的 `.peach-react` 上，卡片 portal 回宿主本身，落在 Preflight 的范围外。 */

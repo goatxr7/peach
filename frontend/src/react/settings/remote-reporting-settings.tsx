@@ -1,32 +1,26 @@
 import { useState } from 'react';
 
-import { SettingsRow } from '@/components/application/settings/settings-rows';
-import { Switch } from '@/components/base/switch/switch';
-import { StatusLabel } from '../components/status-label';
-
 import { apiSend } from '../../api';
-import { Disclosure, ErrorText, Help, Rows, Stack } from './section';
-import { busyProps, useAction } from './use-action';
+import { Disclosure, ErrorText, Help, Stack } from './section';
+import { SharingChoice } from './sharing-choice';
+import { useAction } from './use-action';
+import { codedText, serverLabel } from '../../core/server-text';
 import { interfaceLanguage, t } from '../../i18n';
 
 export interface RemoteReportingState {
   usage: boolean; errors: boolean; available: boolean;
   fields: { usage: string; errors: string }; notice: string;
+  /** 与 `fields`、`notice` 对应的 code，按界面语言取译文。 */
+  field_codes?: { usage: string; errors: string }; notice_code?: string;
   delivery?: Partial<Record<'usage' | 'errors', { status: string; at?: string; last_sent_at?: string; reason?: string }>>;
 }
 
 export function ReportingChoices({ value, onChange, busy = false }: {
   value: RemoteReportingState; onChange(value: RemoteReportingState): void; busy?: boolean;
 }) {
-  return <>
-    <Rows>
-      <SettingsRow label={t('settings:dataSharing.reportErrors')} description={t('settings:dataSharing.reportErrorsHelp')}>
-        <Switch aria-label={t('settings:dataSharing.reportErrors')} isSelected={value.usage && value.errors}
-          onChange={(enabled) => onChange({ ...value, usage: enabled, errors: enabled })} {...busyProps(busy)} />
-      </SettingsRow>
-    </Rows>
-    {!value.available ? <Stack divided><span className="self-start"><StatusLabel>{t('settings:librarySharing.unavailable')}</StatusLabel></span></Stack> : null}
-  </>;
+  return <SharingChoice label={t('settings:dataSharing.reportErrors')} description={t('settings:dataSharing.reportErrorsHelp')}
+    selected={value.usage && value.errors} available={value.available} busy={busy}
+    onChange={(enabled) => onChange({ ...value, usage: enabled, errors: enabled })} />;
 }
 
 export function RemoteReportingSettings({ initial, receipt }: {
@@ -46,9 +40,9 @@ export function RemoteReportingSettings({ initial, receipt }: {
     }} />
     <Stack divided>
       <Disclosure summary={t('settings:diagnosticsReporting.fieldsAndRules')}>
-        <Help>{value.fields.usage}</Help>
-        <Help>{value.fields.errors}</Help>
-        <Help>{value.notice}</Help>
+        <Help>{serverLabel(value.field_codes?.usage ?? '', value.fields.usage)}</Help>
+        <Help>{serverLabel(value.field_codes?.errors ?? '', value.fields.errors)}</Help>
+        <Help>{codedText(value, 'notice')}</Help>
       </Disclosure>
       {lastSent !== null ? <Help>{t('settings:librarySharing.lastSentAt', { date: new Date(lastSent).toLocaleDateString(interfaceLanguage) })}</Help> : null}
     </Stack>

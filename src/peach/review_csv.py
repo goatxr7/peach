@@ -52,6 +52,7 @@ def read_rows(path: Path | str, *, missing_ok: bool = False) -> list[dict[str, s
     # csv 的限制属于进程全局，只增不减，避免并发读者互相恢复成较小限制。
     csv.field_size_limit(max(csv.field_size_limit(), MAX_FIELD_CHARS))
     with target.open(encoding=ENCODING, newline="") as handle:
+        # `strict=True`：非严格模式把引号没闭合就到文件尾的字段当成完整值，截断的候选会被照常处理。
         reader = csv.DictReader(handle, strict=True)
         try:
             return list(reader)
@@ -238,7 +239,8 @@ def _candidate_source_label(paths: list[Path]) -> str:
     names = [path.name for path in paths]
     if len(names) <= 3:
         return "; ".join(names)
-    return "; ".join(names[:3]) + f" 等 {len(names)} 份"
+    from . import interface_text
+    return interface_text.text("server:labels.reviewCsv.moreFiles", {"names": "; ".join(names[:3]), "count": len(names)})
 
 
 def read_candidates(category: str, root: Path | None = None) -> tuple[list[dict], str | None, int]:

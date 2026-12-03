@@ -99,6 +99,12 @@ class TasteHistoryTests(unittest.TestCase):
             failed = refresh_bookmarks([source], store)
         self.assertEqual(failed[0]["status"], "failed")
         self.assertNotIn("私有标题", str(failed))
+        # 资料名不带写死的「书签」后缀，由 `kind` 交给界面按语言写。
+        self.assertEqual((failed[0]["profile"], failed[0]["kind"]), ("default", "bookmarks"))
+        from peach.web_stats import BOOKMARK_PROFILE_CODE, _refresh_warnings
+        warning = _refresh_warnings(failed)
+        self.assertEqual(warning["warning_params"][0]["profile"]["code"], BOOKMARK_PROFILE_CODE)
+        self.assertTrue(warning["warnings"][0].startswith("firefox · default · 书签："), warning["warnings"][0])
         with closing(sqlite3.connect(store)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM history_bookmark").fetchone()[0], 1)
 
@@ -109,7 +115,7 @@ class TasteHistoryTests(unittest.TestCase):
         self.assertEqual(import_history_exports([path], self.root / "store.sqlite")[0]["bookmarks"], 1)
         html = self.root / "普通页面.html"
         html.write_text('<a href="https://example.com">普通页面</a>', encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "书签文件未取得"):
+        with self.assertRaisesRegex(ValueError, "书签文件读取失败"):
             import_history_exports([html], self.root / "invalid.sqlite")
         self.assertFalse((self.root / "invalid.sqlite").exists())
 
@@ -307,7 +313,7 @@ class TasteHistoryTests(unittest.TestCase):
         path = self.root / "History"
         path.write_bytes(b"not a sqlite database")
         with mock.patch("peach.taste_history.discover_history_sources", return_value=[]):
-            with self.assertRaisesRegex(ValueError, "历史文件未取得"):
+            with self.assertRaisesRegex(ValueError, "无法读取浏览器历史文件"):
                 configure_browser(self.root / "private.sqlite", "add", {"name": "custom", "path": str(path)})
 
     def test_download_history_does_not_hide_web_history_in_same_profile(self):

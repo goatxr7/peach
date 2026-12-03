@@ -152,7 +152,7 @@ describe('库外 JAV 作品详情', () => {
         assert.ok(spacing.before >= 16 && Math.abs(spacing.before - spacing.after) < 1, JSON.stringify(spacing));
         await page.locator('[data-jav-preview-toggle]').click();
         const preview = page.locator('[data-jav-video]');
-        const failure = preview.getByRole('note');
+        const failure = preview.getByRole('alert');
         await failure.waitFor();
         assert.equal(await preview.locator('.video-js, video').count(), 0, '失败后移除播放器及其加载状态');
         const bounds = await failure.evaluate(node => {
@@ -457,6 +457,7 @@ describe('库外 JAV 作品详情', () => {
         }
         await withPageDiagnostics(page, '展开作品资源列表', async () => {
           await resourcesToggle.click();
+          await page.locator('[data-want-magnets]').scrollIntoViewIfNeeded();
           await page.getByText('EXM-001 示例资源 1', { exact: false }).waitFor({ state: 'visible' });
         });
         assert.equal(await page.locator('[data-jav-resources] [data-resource-protocol]:visible').count(), 3);
@@ -477,7 +478,7 @@ describe('库外 JAV 作品详情', () => {
         assert.ok(lines.every(line => line.width === '1px' && line.color === line.expected), JSON.stringify(lines));
         assert.ok(await page.locator('[data-jav-resources]').getByRole('button', { name: '添加下载', exact: true }).first().isDisabled());
         assert.deepEqual(await page.locator('[data-resource-actions]').first().locator('button, a').allTextContents(), ['链接来源', '复制链接', '添加下载']);
-        assert.equal(await page.locator('[data-resource-facts]').first().getByText('高清', { exact: true }).count(), 0);
+        assert.equal(await page.locator('[data-resource-facts]').first().getByText('high-definition', { exact: true }).count(), 0);
         const facts = await page.locator('[data-resource-facts]').first().evaluate(node => {
           const boxes = [...node.children].map(child => child.getBoundingClientRect());
           return boxes.map(box => box.y);
@@ -488,7 +489,6 @@ describe('库外 JAV 作品详情', () => {
         await resourcesToggle.click();
         await page.locator('[data-jav-resources] [data-resource-protocol]').first().waitFor({ state: 'visible' });
         await page.getByRole('button', { name: '想要', exact: true }).click();
-        await page.getByRole('button', { name: '取消想要', exact: true }).waitFor({ state: 'visible' });
         await page.getByRole('button', { name: '取消想要', exact: true }).click();
         await page.getByRole('button', { name: '想要', exact: true }).waitFor({ state: 'visible' });
         await settle(page, '#stage[open]');
@@ -586,7 +586,6 @@ describe('库外 JAV 作品详情', () => {
           assert.equal(submitted?.code, 'EXM-001');
         }
       } finally {
-        await Promise.all(context.pages().map(page => page.unrouteAll({ behavior: 'wait' })));
         await context.close();
       }
     });

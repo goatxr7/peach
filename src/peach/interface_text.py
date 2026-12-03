@@ -68,18 +68,34 @@ def nested(value) -> bool:
 
 def text(key: str, params: dict | None = None, language: str = SOURCE_LANGUAGE, *, root: Path = LOCALES) -> str:
     """渲染一句界面文字。模板里用到、参数里没给的占位符原样留着，便于在界面上一眼看出漏传。
-    参数值是 `nested` 那种形状且资源里有那一句时，先按同一语言渲染那一句再填进去；别的值照旧 `str()`。"""
+    参数值是 `nested` 那种形状且资源里有那一句时，先按同一语言渲染那一句再填进去；列表与元组逐项这样渲染，
+    再按同一语言的 `labels.listSeparator` 连起来（前端 `serverLabel` 的 `joinList` 同样处理）；别的值照旧 `str()`。"""
     values = params or {}
+
+    def item(value) -> str:
+        if nested(value) and has(f"server:{value['code']}", language, root=root):
+            return text(f"server:{value['code']}", value.get("params"), language, root=root)
+        return str(value)
 
     def fill(match: re.Match) -> str:
         if match[1] not in values:
             return match[0]
         value = values[match[1]]
-        if nested(value) and has(f"server:{value['code']}", language, root=root):
-            return text(f"server:{value['code']}", value.get("params"), language, root=root)
-        return str(value)
+        if isinstance(value, (list, tuple)):
+            return list_separator(language, root=root).join(map(item, value))
+        return item(value)
 
     return _PLACEHOLDER.sub(fill, template(key, language, root=root))
+
+
+def list_separator(language: str = SOURCE_LANGUAGE, *, root: Path = LOCALES) -> str:
+    """并列几项之间的分隔符（`labels.listSeparator`）；`root` 里没有这一条（开发工具的 `scripts/locales`）时
+    用产品资源里的同一条，都没有时用英文逗号。"""
+    key = "server:labels.listSeparator"
+    for candidate in dict.fromkeys((root, LOCALES)):
+        if has(key, language, root=candidate):
+            return template(key, language, root=candidate)
+    return ", "
 
 
 def ensure_available(root: Path = LOCALES) -> None:
@@ -126,6 +142,20 @@ def request_language(accept_language: str | None) -> str:
 def cli(key: str, params: dict | None = None, /, **values) -> str:
     """命令行的一句话：`cli` 命名空间，按 `local_language` 选语言。"""
     return text(f"cli:{key}", {**(params or {}), **values}, local_language())
+
+
+#: 仓库 `scripts/` 下开发工具的文字。只在源码检出里有，不随安装包发布。
+DEV_LOCALES = PROJECT_ROOT / "scripts" / "locales"
+
+
+def dev(key: str, params: dict | None = None, /, **values) -> str:
+    """开发工具的一句话：`scripts/locales/<语言>/dev.json`，键写成 `<脚本名>.<名字>`，按 `local_language` 选语言。"""
+    return text(f"dev:{key}", {**(params or {}), **values}, local_language(), root=DEV_LOCALES)
+
+
+def dev_log(key: str, params: dict | None = None, /, **values) -> str:
+    """`dev` 同一个键写进日志文件的那一行：日志固定英文（ADR-0159 第三条），与控制台那一行逐句对应。"""
+    return text(f"dev:{key}", {**(params or {}), **values}, "en", root=DEV_LOCALES)
 
 
 def subtree(key: str, language: str = SOURCE_LANGUAGE, *, root: Path = LOCALES) -> dict:

@@ -222,12 +222,13 @@ class SmbResource:
     def remote_parts(self):
         return (*address(self.uri)[2], *self.relative)
 
-    def stat(self):
+    def stat(self, *, with_identity: bool = False):
         transport = self._transport()
         try:
-            info = transport.stat(self.remote_parts)
+            info = transport.stat(self.remote_parts, with_identity=True) if with_identity else transport.stat(self.remote_parts)
             return SimpleNamespace(st_size=info.size, st_mtime=info.mtime, st_mtime_ns=info.mtime_ns,
-                                   st_mode=stat.S_IFDIR if info.is_dir else stat.S_IFREG, is_dir=info.is_dir)
+                                   st_mode=stat.S_IFDIR if info.is_dir else stat.S_IFREG, is_dir=info.is_dir,
+                                   st_ino=info.file_index if with_identity else 0, st_dev=self.uri)
         finally:
             transport.close()
 
@@ -362,13 +363,10 @@ class _OwnedReader(io.IOBase):
         return True
 
 
-def resolve(raw, config=None):
-    """仅解析已声明的 SMB 根；普通本机文件返回 None。"""
-    if isinstance(raw, SmbResource):
-        return raw
-    from . import media_identity, settings_file
+def configured_root(raw, config):
+    """按账本路径找直连 SMB 根，不读取连接凭据。"""
+    from . import media_identity
     from .platform import resolve_root
-    config = config or settings_file.active()
     if not any(value.get('transport') == 'smb' for value in getattr(config, 'storage_roots', {}).values()):
         return None
     location, index, tail = resolve_root(str(raw), config.locations)
@@ -381,11 +379,28 @@ def resolve(raw, config=None):
     if found is None or found[1].get('transport') != 'smb':
         return None
     key, value = found
-    return SmbResource(key, declared, value['mount'], tail, connection_for(config, key, value['mount']))
+    return key, declared, value['mount'], tail
+
+
+def resolve(raw, config=None):
+    """仅解析已声明的 SMB 根；普通本机文件返回 None。"""
+    if isinstance(raw, SmbResource):
+        return raw
+    from . import settings_file
+    config = config or settings_file.active()
+    found = configured_root(raw, config)
+    if found is None:
+        return None
+    key, declared, uri, tail = found
+    return SmbResource(key, declared, uri, tail, connection_for(config, key, uri))
 
 
 def input_url(source):
-    """本机路径原样交给工具；SMB 资源生成进程内有效的回环地址。"""
+    """本机路径原样交给工具；SMB 资源生成进程内有效的回环地址。
+
+    不把 `smb://` 直接交给 FFmpeg：原生 SMB 协议要编译期带上，随包与系统的 FFmpeg 不一定有，
+    统一走回环 HTTP Range。
+    """
     resource = resolve(source)
     return _bridge().register(resource) if resource else str(source)
 

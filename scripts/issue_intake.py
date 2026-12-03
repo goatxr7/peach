@@ -15,6 +15,11 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+
+from peach.interface_text import dev as t  # noqa: E402
+
 TEMPLATES = ROOT / ".github/ISSUE_TEMPLATE"
 LABEL = "status:needs-template"
 MAINTAINERS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
@@ -25,13 +30,13 @@ NOTICE = """\
 这条 issue 没有按模板填写，已自动关闭。请编辑正文，补上模板的章节（缺陷：问题描述、复现步骤、运行环境；\
 建议：使用场景、期望的行为），用通用技术说法描述问题；补齐后会自动重新打开。也可以从 \
 [New issue](https://github.com/peach-mitao/peach/issues/new/choose) 重新选择模板提交，或按 \
-[参与 Peach](https://github.com/peach-mitao/peach/blob/master/CONTRIBUTING.md#开-issue) 里的命令用 `gh` 提交。
+[参与 Peach](https://github.com/peach-mitao/peach/blob/master/CONTRIBUTING.zh-CN.md#开-issue) 里的命令用 `gh` 提交。
 
 This issue was closed automatically because it does not follow an issue template. Edit it to add the \
 template sections (bug: What happened, Steps to reproduce, Environment; feature: Use case, Desired \
 behavior) in plain technical language, and it will reopen. You can also pick a template from \
 [New issue](https://github.com/peach-mitao/peach/issues/new/choose), or submit with `gh` as shown in \
-[CONTRIBUTING](https://github.com/peach-mitao/peach/blob/master/CONTRIBUTING.md#开-issue).
+[CONTRIBUTING](https://github.com/peach-mitao/peach/blob/master/CONTRIBUTING.md#opening-an-issue).
 """
 NOTICE_AUTHOR = "github-actions[bot]"
 NOTICE_MARK = NOTICE.split("，", 1)[0]
@@ -89,11 +94,11 @@ def notice_ids(comments: list[dict]) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=t("issue_intake.description"))
     group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--event", type=Path, help="GitHub issues 事件载荷文件")
-    group.add_argument("--notice", action="store_true", help="输出关闭时的说明")
-    group.add_argument("--notice-ids", type=Path, help="issue 评论列表文件；逐行输出要折叠的提示评论")
+    group.add_argument("--event", type=Path, help=t("issue_intake.eventHelp"))
+    group.add_argument("--notice", action="store_true", help=t("issue_intake.noticeHelp"))
+    group.add_argument("--notice-ids", type=Path, help=t("issue_intake.noticeIdsHelp"))
     args = parser.parse_args(argv)
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")

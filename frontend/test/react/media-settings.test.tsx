@@ -1,14 +1,19 @@
-import { act } from 'react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { CONFIGURATION_URL, PICK_FOLDER_URL } from '../../src/configuration-endpoints';
 import type { ConfigurationData } from '../../src/react/bundle';
 import { CloudDriveGuide } from '../../src/react/settings/clouddrive-guide';
 import { MEDIA_SOURCE_ICONS } from '../../src/ui-kit/media-source-icons';
 import { MediaSettings } from '../../src/react/settings/media-settings';
+import { MEDIA_PROCESSING_KEY } from '../../src/react/settings-panel/settings-data';
+import { queryClient } from '../../src/react/query';
 import { buttonNamed, choose, click, fetchMock, mount, section, sentBody, settle, submit, type } from './render';
 
-vi.mock('../../src/react/settings/service-preferences', () => ({ VideoThumbnailRow: () => null }));
+vi.mock('../../src/react/settings/service-preferences', () => ({ TaskSpeedSettings: () => null }));
+vi.mock('../../src/react/settings/code-pattern-settings', () => ({ CodePatternSettings: () => null }));
+vi.mock('../../src/react/settings/media-processing-settings', () => ({
+  MediaProcessingSettings: () => null, PlaybackTranscodeSettings: () => null,
+}));
 vi.mock('../../src/react/settings/cloud-proxy-settings', () => ({ CloudProxySettings: () => null }));
 vi.mock('@peach/legacy/ui', async (original) => ({
   ...await original<Record<string, unknown>>(),
@@ -21,7 +26,12 @@ vi.mock('../../src/react/library-processing/library-processing', async (original
   ...await original<Record<string, unknown>>(),
   fetchLibraryProcessing: () => processing.read(),
 }));
-afterEach(() => { processing.read.mockReset(); processing.read.mockResolvedValue({ status: 'idle' }) });
+// 每例明确预览开关，避免空缓存发起额外请求或沿用上一例的禁用状态。
+beforeEach(() => queryClient.setQueryData(MEDIA_PROCESSING_KEY, { metadata_only: false }));
+afterEach(() => {
+  processing.read.mockReset(); processing.read.mockResolvedValue({ status: 'idle' });
+  queryClient.removeQueries({ queryKey: MEDIA_PROCESSING_KEY, exact: true });
+});
 
 const data = (over: Partial<ConfigurationData> = {}): ConfigurationData => ({
   editable: true, notice: '', revision: 'rev-1', media_dirs: ['D:\\Media'], library_count: 1, port: 9123, facts: [], ...over,
@@ -62,7 +72,8 @@ it('局域网 HTTP 页面没有 randomUUID 时，旧目录补上媒体库身份�
     const host = await open({ media_sources: [{ location: 'local', root: '/media', path: '/media', cost: 'free' }] });
     expect(host.querySelector('form')).not.toBeNull();
     await submit(host.querySelector('form'));
-    expect(sentBody(fetcher).media_sources[0].library_id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    const save = fetcher.mock.calls.findIndex(([, init]) => (init as RequestInit | undefined)?.method === 'POST');
+    expect(sentBody(fetcher, save).media_sources[0].library_id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   } finally {
     vi.unstubAllGlobals();
   }
@@ -83,11 +94,45 @@ describe('媒体目录', () => {
     expect(source()?.textContent).toContain('SMB 共享');
     expect(paths(host)[0]?.value).toBe('smb://');
     expect(host.querySelector('input[aria-label="SMB 密码 1"]')?.getAttribute('type')).toBe('password');
+    expect(host.textContent).not.toContain('清除该共享的登录信息');
     await type(paths(host)[0], '');
     expect(source()?.textContent).toContain('SMB 共享');
     expect(host.querySelector('[aria-label="SMB 账号 1"]')).not.toBeNull();
     await choose(source(), '本地磁盘');
     expect(host.querySelector('[aria-label="SMB 账号 1"]')).toBeNull();
+  });
+
+  it('清除已保存的 SMB 登录信息时禁用凭据字段，取消或更换路径后恢复', async () => {
+    const host = await open({ media_sources: [{ location: 'local', root: 'P:\\NAS', path: 'smb://nas/Movies',
+      root_id: 'nas-root', transport: 'smb', smb_username: 'reader', smb_password_saved: true }] });
+    const fields = () => [host.querySelector<HTMLInputElement>('input[aria-label="SMB 账号 1"]')!.disabled,
+      host.querySelector<HTMLInputElement>('input[aria-label="SMB 密码 1"]')!.disabled,
+      [...host.querySelectorAll<HTMLLabelElement>('label')].find((label) => label.textContent?.includes('要求 SMB 加密'))!
+        .querySelector<HTMLInputElement>('input')!.disabled];
+    const remove = () => [...host.querySelectorAll<HTMLLabelElement>('label')].find((label) => label.textContent === '清除该共享的登录信息')!;
+    expect(fields()).toEqual([false, false, false]);
+    await click(remove());
+    expect(fields()).toEqual([true, true, true]);
+    await click(remove());
+    expect(fields()).toEqual([false, false, false]);
+    await click(remove());
+    await type(paths(host)[0], 'smb://nas/Other');
+    expect(remove()).toBeUndefined();
+    expect(fields()).toEqual([false, false, false]);
+  });
+
+  it('关掉视频预览生成时，自定义步骤里的九宫格变灰并说明，其他步骤照常', async () => {
+    const before = queryClient.getQueryData(MEDIA_PROCESSING_KEY);
+    queryClient.setQueryData(MEDIA_PROCESSING_KEY, { metadata_only: true });
+    try {
+      const host = await open({ media_sources: [{ location: 'local', root: 'D:\\Media', path: 'D:\\Media', library_policy: 'custom', library_stages: 'probe,preview' }] });
+      const step = (text: string) => [...host.querySelectorAll<HTMLLabelElement>('label')]
+        .find((label) => label.textContent === text)!.querySelector<HTMLInputElement>('input')!;
+      expect([step('生成九宫格预览').disabled, step('生成九宫格预览').checked, step('读取视频信息').disabled]).toEqual([true, true, false]);
+      expect(host.textContent).toContain('九宫格这一步不会执行');
+    } finally {
+      queryClient.setQueryData(MEDIA_PROCESSING_KEY, before);
+    }
   });
 
   it('保存 SMB 来源保留目录身份，密码输入保持为空', async () => {
@@ -281,7 +326,7 @@ describe('选择文件夹', () => {
     const [url, init] = fetcher.mock.calls[0] ?? [];
     expect(url).toBe(PICK_FOLDER_URL);
     expect(init?.method).toBe('POST');
-    expect(sentBody(fetcher)).toEqual({ initial: 'D:\\Media' });
+    expect(sentBody(fetcher)).toEqual({ initial: 'D:\\Media', purpose: 'media', start: true });
     expect(paths(host)[0]?.value).toBe('E:\\Movies');
     expect(pick.getAttribute('aria-busy'), '对话框关了忙态要撤掉').toBeNull();
   });
@@ -371,36 +416,35 @@ describe('保存', () => {
 
 it('CloudDrive 建议按硬盘分三档，页内只留怎么填，原理链到仓库文档', async () => {
   const host = await mount(<CloudDriveGuide />);
+  const toggle = buttonNamed('CloudDrive 设置帮助', host)!;
+  expect(toggle.getAttribute('aria-expanded')).toBe('false');
+  await click(toggle);
   const tiers = host.querySelectorAll('[aria-label="按缓存所在硬盘分档"] > li');
   expect(tiers).toHaveLength(3);
   expect([...tiers[0]!.querySelectorAll('dt')].map((dt) => dt.textContent))
     .toEqual(['缓存上限', '读取长度（默认 / 最小）', '同时处理视频']);
   expect(host.textContent).toContain('256 / 128 KB');
   expect(host.textContent).toContain('上限不要填 0');
-  expect(host.querySelector('details')?.open).toBe(false);
   expect([...host.querySelectorAll('a')].map((a) => a.getAttribute('href'))).toEqual([
     'https://www.clouddrive2.com/help.html',
-    'https://github.com/peach-mitao/peach/blob/master/docs/CLOUDDRIVE.md',
+    'https://github.com/peach-mitao/peach/blob/master/docs/guide/CLOUDDRIVE.md',
   ]);
 });
 
-it('折叠开合走共用 Collapse：点开长到内容高度，收起时高度收回 0 并锁住正文', async () => {
-  vi.useFakeTimers();
+it('设置帮助展开时显示完整正文，收起后移出可访问内容', async () => {
   const host = await mount(<CloudDriveGuide />);
-  const details = host.querySelector('details')!;
-  const summary = details.querySelector('summary')!;
-  const body = document.getElementById(summary.getAttribute('aria-controls')!)!;
-  expect(body.parentElement).toBe(details);
-  expect(body.inert).toBe(true);
-  await click(summary);
-  expect(details.open).toBe(true);
-  expect(summary.getAttribute('aria-expanded')).toBe('true');
-  expect(body.classList.contains('ui-fcollapse')).toBe(true);
-  expect(body.inert).toBe(false);
-  await act(async () => { vi.advanceTimersByTime(260); });
-  expect(body.style.height).toBe('auto');
-  await click(summary);
-  expect(summary.getAttribute('aria-expanded')).toBe('false');
-  expect(body.style.height).toBe('0px');
-  expect(body.inert).toBe(true);
+  const toggle = buttonNamed('CloudDrive 设置帮助', host)!;
+  const body = document.getElementById(toggle.getAttribute('aria-controls')!)!;
+  expect(body.getAttribute('hidden')).toBe('until-found');
+  expect(body.getAttribute('aria-hidden')).toBe('true');
+  await click(toggle);
+  expect(toggle.getAttribute('aria-expanded')).toBe('true');
+  expect(body.hasAttribute('hidden')).toBe(false);
+  expect(body.getAttribute('aria-hidden')).toBe('false');
+  expect(body.style.getPropertyValue('--disclosure-panel-height')).toBe('auto');
+  await click(toggle);
+  expect(toggle.getAttribute('aria-expanded')).toBe('false');
+  expect(body.style.getPropertyValue('--disclosure-panel-height')).toBe('0px');
+  expect(body.getAttribute('hidden')).toBe('until-found');
+  expect(body.getAttribute('aria-hidden')).toBe('true');
 });
